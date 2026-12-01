@@ -53,7 +53,7 @@ class MainActivity : AppCompatActivity() {
     private var isPlayingActive = false
 
     companion object {
-        private const val PORTAL_URL = "https://msx-portal.pages.dev/app"
+        private const val PORTAL_URL = "https://msx.ottgeo.net/app"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
