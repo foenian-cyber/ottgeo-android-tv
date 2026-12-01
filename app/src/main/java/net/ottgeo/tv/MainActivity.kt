@@ -342,6 +342,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun enterPip(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevisionDevice() &&
+                packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                runOnUiThread {
+                    try {
+                        val params = PictureInPictureParams.Builder()
+                            .setAspectRatio(Rational(16, 9))
+                            .build()
+                        enterPictureInPictureMode(params)
+                    } catch (_: Exception) {}
+                }
+                return true
+            }
+            return false
+        }
+
+        @JavascriptInterface
         fun setAudioTrack(index: Int) {
             runOnUiThread {
                 val p = exoPlayer ?: return@runOnUiThread
