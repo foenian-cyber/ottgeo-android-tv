@@ -1,9 +1,15 @@
 package net.ottgeo.tv
 
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
+import android.app.UiModeManager
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -44,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var exoPlayer: ExoPlayer? = null
     private var isPipMode = false
+    private var isPlayingActive = false
 
     companion object {
         private const val PORTAL_URL = "https://msx-portal.pages.dev/app"
@@ -75,6 +82,35 @@ class MainActivity : AppCompatActivity() {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun isTelevisionDevice(): Boolean {
+        val uiMode = getSystemService(UI_MODE_SERVICE) as? UiModeManager
+        return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isPlayingActive && !isTelevisionDevice()) {
+            if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            webView.visibility = View.GONE
+            applyPipBounds(false)
+        } else {
+            webView.visibility = View.VISIBLE
+            applyPipBounds(isPipMode)
+        }
     }
 
     private fun initExoPlayer() {
@@ -143,7 +179,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.1"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -175,19 +211,10 @@ class MainActivity : AppCompatActivity() {
                 lp.leftMargin = 0
                 lp.topMargin = 0
             } else {
-                val density = resources.displayMetrics.density
-                val dpWidth = totalW / density
-                if (dpWidth <= 820f) {
-                    lp.leftMargin = 0
-                    lp.topMargin = (totalH * 0.064f).toInt()
-                    lp.width = totalW
-                    lp.height = (totalH * 0.28f).toInt()
-                } else {
-                    lp.leftMargin = (totalW * 0.015f).toInt()
-                    lp.topMargin = (totalH * 0.072f).toInt()
-                    lp.width = (totalW * 0.355f).toInt()
-                    lp.height = (totalH * 0.37f).toInt()
-                }
+                lp.leftMargin = (totalW * 0.015f).toInt()
+                lp.topMargin = (totalH * 0.072f).toInt()
+                lp.width = (totalW * 0.355f).toInt()
+                lp.height = (totalH * 0.37f).toInt()
             }
             playerView.layoutParams = lp
         }
@@ -203,13 +230,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        exoPlayer?.pause()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!inPip) exoPlayer?.pause()
     }
 
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        exoPlayer?.play()
+        if (isPlayingActive) exoPlayer?.play()
     }
 
     override fun onDestroy() {
@@ -223,6 +251,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun play(url: String) {
             runOnUiThread {
+                isPlayingActive = true
                 val player = exoPlayer ?: return@runOnUiThread
                 val builder = MediaItem.Builder().setUri(Uri.parse(url))
                 val lower = url.lowercase()
@@ -238,6 +267,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun stop() {
             runOnUiThread {
+                isPlayingActive = false
                 exoPlayer?.stop()
                 exoPlayer?.clearMediaItems()
             }
