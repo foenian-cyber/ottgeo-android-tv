@@ -235,6 +235,7 @@ class MainActivity : AppCompatActivity() {
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (exoPlayer !== player) return
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
@@ -256,6 +257,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onRenderedFirstFrame() {
+                if (exoPlayer !== player) return
                 firstFrameRendered = true
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
@@ -266,12 +268,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (exoPlayer !== player) return
                 if (firstFrameRendered && videoSize.width > 0 && videoSize.height > 0) {
                     evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady(${videoSize.width},${videoSize.height});")
                 }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                if (exoPlayer !== player) return
                 val p = exoPlayer ?: return
                 val vf = p.videoFormat
                 if (vf != null) {
@@ -283,6 +287,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (exoPlayer !== player) return
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 firstFrameRendered = false
                 if (!usingSoftwareVideo && currentPlayUrl.isNotEmpty() && isPlayingActive) {
@@ -313,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         val url = currentPlayUrl
         if (url.isEmpty() || !isPlayingActive) return
         swVideoChannelKeys.add(channelKeyFromUrl(url))
-        evalJs("if(window.showToast)showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');")
+        evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
         initExoPlayer(preferSoftwareVideo = true)
         prepareAndPlayInternal(url)
     }
@@ -361,7 +366,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.3.2"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.3.3"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
