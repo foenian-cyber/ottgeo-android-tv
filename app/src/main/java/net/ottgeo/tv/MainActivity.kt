@@ -3,12 +3,15 @@ package net.ottgeo.tv
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
 import android.view.KeyEvent
 import android.view.View
@@ -21,19 +24,24 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -51,6 +59,30 @@ class MainActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var isPipMode = false
     private var isPlayingActive = false
+    private var firstFrameRendered = false
+
+    @Volatile private var cachedBufferSec: Double = 0.0
+    @Volatile private var cachedFps: Float = 0f
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val statsPoller = object : Runnable {
+        override fun run() {
+            val p = exoPlayer
+            if (p != null && isPlayingActive) {
+                cachedBufferSec = ((p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)) / 1000.0
+                val vf = p.videoFormat
+                if (vf != null) {
+                    if (vf.frameRate > 0f) cachedFps = vf.frameRate
+                    if (vf.bitrate > 0) {
+                        evalJs("if(window.onAndroidPlayerBitrate)onAndroidPlayerBitrate(${vf.bitrate});")
+                    }
+                }
+            } else {
+                cachedBufferSec = 0.0
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
 
     companion object {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
@@ -59,6 +91,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (isTelevisionDevice()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
         hideSystemBars()
@@ -69,6 +104,7 @@ class MainActivity : AppCompatActivity() {
 
         initExoPlayer()
         initWebView()
+        mainHandler.postDelayed(statsPoller, 1000L)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -86,8 +122,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun isTelevisionDevice(): Boolean {
         val uiMode = getSystemService(UI_MODE_SERVICE) as? UiModeManager
-        return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val isTvMode = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val hasTouch = packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        return isTvMode || hasLeanback || !hasTouch
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideSystemBars()
+        if (isPipMode) {
+            rootContainer.postDelayed({ applyPipBounds(true) }, 120L)
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -113,24 +159,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun initExoPlayer() {
         val okHttp = OkHttpClient.Builder()
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .build()
 
         val dataSourceFactory = OkHttpDataSource.Factory(okHttp)
-            .setUserAgent("OTTGeoAndroid/1.0 ExoPlayer")
+            .setUserAgent("OTT-Play/1.0")
+
+        // Software FFmpeg audio fallback (AC-3, E-AC-3, MP2, DTS) + hardware decoder fallback for Amlogic/Rockchip TV boxes
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 15000, 600, 1200)
+            .setBufferDurationsMs(
+                15000, // minBufferMs (stable on 7 Mbps & 16+ Mbps)
+                45000, // maxBufferMs
+                1200,  // bufferForPlaybackMs (fast zapping)
+                3500   // bufferForPlaybackAfterRebufferMs (no micro-stutter loop)
+            )
             .build()
 
-        exoPlayer = ExoPlayer.Builder(this)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttrs, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
 
         exoPlayer?.addListener(object : Player.Listener {
@@ -140,25 +204,49 @@ class MainActivity : AppCompatActivity() {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
                     }
                     Player.STATE_READY -> {
-                        evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-                        val vs = exoPlayer?.videoSize
-                        val w = vs?.width ?: 0
-                        val h = vs?.height ?: 0
-                        evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+                        if (firstFrameRendered) {
+                            evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                            val vs = exoPlayer?.videoSize
+                            val w = vs?.width ?: 0
+                            val h = vs?.height ?: 0
+                            evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+                        }
                     }
                     Player.STATE_ENDED -> {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                        evalJs("if(window.onAndroidPlayerEnded)onAndroidPlayerEnded();")
                     }
                 }
             }
 
+            override fun onRenderedFirstFrame() {
+                firstFrameRendered = true
+                evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                val vs = exoPlayer?.videoSize
+                val w = vs?.width ?: 0
+                val h = vs?.height ?: 0
+                evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
+                if (firstFrameRendered && videoSize.width > 0 && videoSize.height > 0) {
                     evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady(${videoSize.width},${videoSize.height});")
                 }
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                val p = exoPlayer ?: return
+                val vf = p.videoFormat
+                if (vf != null) {
+                    if (vf.frameRate > 0f) cachedFps = vf.frameRate
+                    if (vf.bitrate > 0) {
+                        evalJs("if(window.onAndroidPlayerBitrate)onAndroidPlayerBitrate(${vf.bitrate});")
+                    }
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
+                firstFrameRendered = false
                 val msg = JSONObject.quote("სტრიმი მიუწვდომელია")
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
             }
@@ -179,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.1"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.3"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -210,7 +298,14 @@ class MainActivity : AppCompatActivity() {
                 lp.height = ViewGroup.LayoutParams.MATCH_PARENT
                 lp.leftMargin = 0
                 lp.topMargin = 0
+            } else if (totalH > totalW) {
+                // Portrait mobile layout matches CSS @media (max-width: 820px) and (orientation: portrait)
+                lp.leftMargin = 0
+                lp.topMargin = (totalH * 0.064f).toInt()
+                lp.width = totalW
+                lp.height = (totalH * 0.28f).toInt()
             } else {
+                // Landscape TV / Tablet / Mobile PiP
                 lp.leftMargin = (totalW * 0.015f).toInt()
                 lp.topMargin = (totalH * 0.072f).toInt()
                 lp.width = (totalW * 0.355f).toInt()
@@ -241,6 +336,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(statsPoller)
         exoPlayer?.release()
         exoPlayer = null
         super.onDestroy()
@@ -249,14 +345,24 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
 
         @JavascriptInterface
+        fun isTv(): Boolean {
+            return isTelevisionDevice()
+        }
+
+        @JavascriptInterface
         fun play(url: String) {
             runOnUiThread {
                 isPlayingActive = true
+                firstFrameRendered = false
+                cachedBufferSec = 0.0
+                cachedFps = 0f
                 val player = exoPlayer ?: return@runOnUiThread
                 val builder = MediaItem.Builder().setUri(Uri.parse(url))
                 val lower = url.lowercase()
                 if (lower.contains(".m3u8")) {
                     builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                } else if (lower.endsWith(".ts") || lower.contains("/mpegts")) {
+                    builder.setMimeType(MimeTypes.VIDEO_MP2T)
                 }
                 player.setMediaItem(builder.build())
                 player.prepare()
@@ -268,6 +374,9 @@ class MainActivity : AppCompatActivity() {
         fun stop() {
             runOnUiThread {
                 isPlayingActive = false
+                firstFrameRendered = false
+                cachedBufferSec = 0.0
+                cachedFps = 0f
                 exoPlayer?.stop()
                 exoPlayer?.clearMediaItems()
             }
@@ -301,17 +410,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getBufferSec(): Double {
-            var sec = 0.0
-            val latch = java.util.concurrent.CountDownLatch(1)
-            runOnUiThread {
-                val p = exoPlayer
-                if (p != null) {
-                    sec = ((p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)) / 1000.0
-                }
-                latch.countDown()
-            }
-            try { latch.await(150, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-            return sec
+            return cachedBufferSec
+        }
+
+        @JavascriptInterface
+        fun getFps(): Float {
+            return cachedFps
         }
 
         @JavascriptInterface
