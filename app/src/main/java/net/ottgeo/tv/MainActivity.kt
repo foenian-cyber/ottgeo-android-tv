@@ -42,6 +42,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -54,6 +55,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -79,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private var currentPlayUrl: String = ""
     private var currentPlaySeq: Int = 0
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
+    private var preferredAudioLang: String = ""
     private val swVideoChannelKeys = HashSet<String>()
 
     @Volatile private var cachedBufferSec: Double = 0.0
@@ -153,10 +156,12 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.web_view)
 
         okHttpClient = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .build()
 
         initMediaSourceFactories()
@@ -276,6 +281,7 @@ class MainActivity : AppCompatActivity() {
             // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all Android TV boxes & phones
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
+            .setAllowedVideoJoiningTimeMs(5000L)
 
         if (preferSoftwareVideo) {
             renderersFactory.setMediaCodecSelector(MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
@@ -295,16 +301,18 @@ class MainActivity : AppCompatActivity() {
 
         // Relaxed IPTV TrackSelector: prevents Amlogic/Rockchip TV boxes from rejecting 1080p50 / 1080i50 / mixed-codec streams
         val trackSelector = DefaultTrackSelector(this)
-        trackSelector.setParameters(
-            trackSelector.buildUponParameters()
-                .setExceedVideoConstraintsIfNecessary(true)
-                .setExceedRendererCapabilitiesIfNecessary(true)
-                .setAllowAudioMixedMimeTypeAdaptiveness(true)
-                .setAllowAudioMixedSampleRateAdaptiveness(true)
-                .setAllowAudioMixedChannelCountAdaptiveness(true)
-                .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                .setAllowVideoNonSeamlessAdaptiveness(true)
-        )
+        val tsParams = trackSelector.buildUponParameters()
+            .setExceedVideoConstraintsIfNecessary(true)
+            .setExceedRendererCapabilitiesIfNecessary(true)
+            .setAllowAudioMixedMimeTypeAdaptiveness(true)
+            .setAllowAudioMixedSampleRateAdaptiveness(true)
+            .setAllowAudioMixedChannelCountAdaptiveness(true)
+            .setAllowVideoMixedMimeTypeAdaptiveness(true)
+            .setAllowVideoNonSeamlessAdaptiveness(true)
+        if (preferredAudioLang.isNotEmpty()) {
+            tsParams.setPreferredAudioLanguage(preferredAudioLang)
+        }
+        trackSelector.setParameters(tsParams)
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(2500, 15000, 1200, 2000)
@@ -316,14 +324,21 @@ class MainActivity : AppCompatActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val liveSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
+            .setFallbackMinPlaybackSpeed(0.97f)
+            .setFallbackMaxPlaybackSpeed(1.03f)
+            .build()
+
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setLivePlaybackSpeedControl(liveSpeedControl)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
         player.setAudioAttributes(audioAttrs, true)
         player.setWakeMode(C.WAKE_MODE_NETWORK)
+        player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
         player.setVideoSurfaceView(exoSurfaceView)
 
         player.addListener(object : Player.Listener {
@@ -355,7 +370,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                if (isPlayingActive) refreshCachedAudioTracks(player)
+                if (isPlayingActive) {
+                    refreshCachedAudioTracks(player)
+                    evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -396,6 +414,36 @@ class MainActivity : AppCompatActivity() {
         exoPlayer = player
     }
 
+    private fun formatAudioCodecName(mime: String?, codecs: String?): String {
+        val m = (mime ?: "").lowercase()
+        val c = (codecs ?: "").lowercase()
+        return when {
+            m.contains("eac3") || c.contains("ec-3") -> "DD+"
+            m.contains("ac3") || c.contains("ac-3") -> "AC-3"
+            m.contains("ac4") -> "AC-4"
+            m.contains("dts") -> "DTS"
+            m.contains("mp4a") || m.contains("aac") -> "AAC"
+            m.contains("mpeg-l2") || m.contains("mp2") -> "MP2"
+            m.contains("mpeg") || m.contains("mp3") -> "MP3"
+            m.contains("opus") -> "Opus"
+            m.contains("vorbis") -> "Vorbis"
+            m.contains("flac") -> "FLAC"
+            m.contains("raw") || m.contains("pcm") -> "PCM"
+            else -> ""
+        }
+    }
+
+    private fun formatChannelLayout(ch: Int): String {
+        return when {
+            ch >= 8 -> "7.1"
+            ch == 6 -> "5.1"
+            ch == 2 -> "2.0"
+            ch == 1 -> "1.0"
+            ch > 0 -> "${ch}ch"
+            else -> ""
+        }
+    }
+
     private fun refreshCachedAudioTracks(player: ExoPlayer) {
         try {
             val arr = JSONArray()
@@ -406,7 +454,10 @@ class MainActivity : AppCompatActivity() {
                     val fmt = g.getTrackFormat(i)
                     val obj = JSONObject()
                     obj.put("lang", fmt.language ?: "")
-                    obj.put("label", fmt.label ?: fmt.language ?: "")
+                    obj.put("label", fmt.label ?: "")
+                    obj.put("codec", formatAudioCodecName(fmt.sampleMimeType, fmt.codecs))
+                    obj.put("channels", formatChannelLayout(fmt.channelCount))
+                    obj.put("bitrateKbps", if (fmt.bitrate > 0) (fmt.bitrate / 1000) else 0)
                     obj.put("active", g.isTrackSelected(i))
                     arr.put(obj)
                 }
@@ -457,6 +508,13 @@ class MainActivity : AppCompatActivity() {
             defaultMediaSourceFactory!!.createMediaSource(mediaItem)
         }
 
+        val cleanParams = player.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        if (preferredAudioLang.isNotEmpty()) {
+            cleanParams.setPreferredAudioLanguage(preferredAudioLang)
+        }
+        player.trackSelectionParameters = cleanParams.build()
         player.setVideoSurfaceView(exoSurfaceView)
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -481,7 +539,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.2.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.3.1"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -671,6 +729,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setPreferredAudioLanguage(langCode: String) {
+            runOnUiThread {
+                val clean = langCode.trim().lowercase()
+                preferredAudioLang = clean
+                val player = exoPlayer ?: return@runOnUiThread
+                val b = player.trackSelectionParameters.buildUpon()
+                if (clean.isNotEmpty()) {
+                    b.setPreferredAudioLanguage(clean)
+                } else {
+                    b.setPreferredAudioLanguage(null)
+                }
+                player.trackSelectionParameters = b.build()
+            }
+        }
+
+        @JavascriptInterface
         fun setAudioTrack(index: Int) {
             runOnUiThread {
                 val player = exoPlayer ?: return@runOnUiThread
@@ -687,6 +761,7 @@ class MainActivity : AppCompatActivity() {
                                 .addOverride(override)
                                 .build()
                             refreshCachedAudioTracks(player)
+                            evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                             return@runOnUiThread
                         }
                         cur++
