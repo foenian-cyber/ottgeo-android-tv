@@ -38,14 +38,21 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -62,6 +69,8 @@ class MainActivity : AppCompatActivity() {
 
     private var exoPlayer: ExoPlayer? = null
     private var okHttpClient: OkHttpClient? = null
+    private var hlsMediaSourceFactory: HlsMediaSource.Factory? = null
+    private var defaultMediaSourceFactory: DefaultMediaSourceFactory? = null
     private var playerUsesSoftwareVideo = false
 
     private var isPipMode = false
@@ -150,6 +159,7 @@ class MainActivity : AppCompatActivity() {
             .followSslRedirects(true)
             .build()
 
+        initMediaSourceFactories()
         loadSwVideoKeys()
         buildExoPlayer(preferSoftwareVideo = false)
         initWebView()
@@ -159,6 +169,27 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript("if(window.handleBackAction){handleBackAction();}", null)
             }
         })
+    }
+
+    private fun initMediaSourceFactories() {
+        val httpFactory = OkHttpDataSource.Factory(okHttpClient!!)
+            .setUserAgent(USER_AGENT)
+
+        // Broadcast IPTV TS flags: lock immediately on non-IDR H.264 keyframes & detect access units (prevents black screen on DVB/satellite re-streams)
+        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+
+        val hlsExtractorFactory = DefaultHlsExtractorFactory(tsFlags, false)
+        val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
+        val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
+
+        hlsMediaSourceFactory = HlsMediaSource.Factory(httpFactory)
+            .setExtractorFactory(hlsExtractorFactory)
+            .setAllowChunklessPreparation(false)
+            .setLoadErrorHandlingPolicy(errorPolicy)
+
+        defaultMediaSourceFactory = DefaultMediaSourceFactory(httpFactory, tsExtractorsFactory)
+            .setLoadErrorHandlingPolicy(errorPolicy)
     }
 
     private fun hideSystemBars() {
@@ -242,7 +273,7 @@ class MainActivity : AppCompatActivity() {
         playerUsesSoftwareVideo = preferSoftwareVideo
 
         val renderersFactory = DefaultRenderersFactory(this)
-            // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all devices
+            // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all Android TV boxes & phones
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
 
@@ -262,13 +293,23 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
+        // Relaxed IPTV TrackSelector: prevents Amlogic/Rockchip TV boxes from rejecting 1080p50 / 1080i50 / mixed-codec streams
+        val trackSelector = DefaultTrackSelector(this)
+        trackSelector.setParameters(
+            trackSelector.buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedSampleRateAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
+        )
+
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(2500, 15000, 1200, 2000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
-
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient!!)
-            .setUserAgent(USER_AGENT)
 
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -276,11 +317,13 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         val player = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setHandleAudioBecomingNoisy(true)
             .build()
 
         player.setAudioAttributes(audioAttrs, true)
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.setVideoSurfaceView(exoSurfaceView)
 
         player.addListener(object : Player.Listener {
@@ -311,7 +354,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+            override fun onTracksChanged(tracks: Tracks) {
                 if (isPlayingActive) refreshCachedAudioTracks(player)
             }
 
@@ -399,14 +442,23 @@ class MainActivity : AppCompatActivity() {
         cachedFps = 0f
         cachedAudioTracksJson = "[]"
 
-        val builder = MediaItem.Builder().setUri(Uri.parse(url))
+        val uri = Uri.parse(url)
         val lower = url.lowercase()
-        if (lower.contains(".m3u8") || lower.contains("m3u8?")) {
-            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        val isHls = lower.contains(".m3u8") || lower.contains("m3u8?")
+        val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (isHls) {
+            itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val mediaItem = itemBuilder.build()
+
+        val mediaSource = if (isHls) {
+            hlsMediaSourceFactory!!.createMediaSource(mediaItem)
+        } else {
+            defaultMediaSourceFactory!!.createMediaSource(mediaItem)
         }
 
         player.setVideoSurfaceView(exoSurfaceView)
-        player.setMediaItem(builder.build())
+        player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
 
@@ -429,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.1.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.2.0"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
