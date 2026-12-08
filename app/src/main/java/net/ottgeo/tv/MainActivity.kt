@@ -112,7 +112,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
         private const val PREFS_NAME = "ottgeo_prefs"
-        private const val KEY_SW_VIDEO = "sw_video_keys"
+        private const val KEY_SW_VIDEO = "sw_video_keys_v2"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
     }
 
@@ -180,9 +180,8 @@ class MainActivity : AppCompatActivity() {
         val httpFactory = OkHttpDataSource.Factory(okHttpClient!!)
             .setUserAgent(USER_AGENT)
 
-        // Broadcast IPTV TS flags: lock immediately on non-IDR H.264 keyframes & detect access units (prevents black screen on DVB/satellite re-streams)
-        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+        // Broadcast IPTV TS flag: FLAG_ALLOW_NON_IDR_KEYFRAMES only (matches OTT-Play; avoids AUD frame-boundary stalls on interlaced IPTV)
+        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
 
         val hlsExtractorFactory = DefaultHlsExtractorFactory(tsFlags, false)
         val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
@@ -190,7 +189,7 @@ class MainActivity : AppCompatActivity() {
 
         hlsMediaSourceFactory = HlsMediaSource.Factory(httpFactory)
             .setExtractorFactory(hlsExtractorFactory)
-            .setAllowChunklessPreparation(false)
+            .setAllowChunklessPreparation(true)
             .setLoadErrorHandlingPolicy(errorPolicy)
 
         defaultMediaSourceFactory = DefaultMediaSourceFactory(httpFactory, tsExtractorsFactory)
@@ -385,7 +384,12 @@ class MainActivity : AppCompatActivity() {
                     Player.STATE_READY -> {
                         refreshCachedAudioTracks(player)
                         if (firstFrameRendered) {
+                            mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                        } else if (!playerUsesSoftwareVideo) {
+                            // Only start HW-hang timer AFTER media is buffered & ready (never during network buffering)
+                            mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                            mainHandler.postDelayed(hwFreezeCheckRunnable, 4500L)
                         }
                     }
                     Player.STATE_ENDED -> {
@@ -523,9 +527,6 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
         mainHandler.removeCallbacks(telemetryTicker)
         mainHandler.postDelayed(telemetryTicker, 1000L)
-        if (!preferSoftwareVideo) {
-            mainHandler.postDelayed(hwFreezeCheckRunnable, 3500L)
-        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -539,7 +540,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.3.1"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.3.2"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
