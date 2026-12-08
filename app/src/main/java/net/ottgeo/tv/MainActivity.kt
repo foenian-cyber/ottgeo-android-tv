@@ -317,8 +317,11 @@ class MainActivity : AppCompatActivity() {
         }
         trackSelector.setParameters(tsParams)
 
+        // Aggressive IPTV segment pre-download (15s min / 60s max forward buffer, 2s fast-start zap, 4.5s rebuffer cushion, 10s back-buffer)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(5000, 25000, 3333, 5000)
+            .setBufferDurationsMs(15000, 60000, 2000, 4500)
+            .setBackBuffer(10000, true)
+            .setTargetBufferBytes(C.LENGTH_UNSET)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -536,7 +539,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.1"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.2"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
