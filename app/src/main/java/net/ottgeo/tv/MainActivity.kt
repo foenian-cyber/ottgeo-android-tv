@@ -82,6 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
     private var preferredAudioLang: String = ""
     private var lastAspectRatio: Float = 0f
+    private var videoDecoderMode: String = "auto"
     private val swVideoChannelKeys = HashSet<String>()
 
     @Volatile private var cachedBufferSec: Double = 0.0
@@ -113,6 +114,7 @@ class MainActivity : AppCompatActivity() {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
         private const val PREFS_NAME = "ottgeo_prefs"
         private const val KEY_SW_VIDEO = "sw_video_keys_v3"
+        private const val KEY_DEC_MODE = "video_dec_mode"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
     }
 
@@ -121,6 +123,8 @@ class MainActivity : AppCompatActivity() {
             val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             val saved = prefs.getStringSet(KEY_SW_VIDEO, null)
             if (saved != null) swVideoChannelKeys.addAll(saved)
+            val savedMode = prefs.getString(KEY_DEC_MODE, "auto") ?: "auto"
+            videoDecoderMode = if (savedMode == "hw" || savedMode == "sw") savedMode else "auto"
         } catch (_: Exception) {}
     }
 
@@ -379,7 +383,7 @@ class MainActivity : AppCompatActivity() {
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-                        } else if (!playerUsesSoftwareVideo) {
+                        } else if (!playerUsesSoftwareVideo && videoDecoderMode == "auto") {
                             // Only start HW-hang timer AFTER media is buffered & ready (never during network buffering)
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             mainHandler.postDelayed(hwFreezeCheckRunnable, 4500L)
@@ -464,7 +468,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkHardwareDecoderHang() {
-        if (!isPlayingActive || firstFrameRendered || playerUsesSoftwareVideo || currentPlayUrl.isEmpty()) return
+        if (!isPlayingActive || firstFrameRendered || playerUsesSoftwareVideo || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
         switchToSoftwareAndReplay()
     }
 
@@ -532,7 +536,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.1"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -632,6 +636,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getVideoDecoderMode(): String {
+            return videoDecoderMode
+        }
+
+        @JavascriptInterface
+        fun setVideoDecoderMode(mode: String) {
+            runOnUiThread {
+                val m = mode.trim().lowercase()
+                videoDecoderMode = if (m == "hw" || m == "sw") m else "auto"
+                try {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_DEC_MODE, videoDecoderMode)
+                        .apply()
+                } catch (_: Exception) {}
+                if (isPlayingActive && currentPlayUrl.isNotEmpty()) {
+                    val wantSw = when (videoDecoderMode) {
+                        "sw" -> true
+                        "hw" -> false
+                        else -> swVideoChannelKeys.contains(channelKeyFromUrl(currentPlayUrl))
+                    }
+                    playInternal(currentPlayUrl, preferSoftwareVideo = wantSw)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun exitApp() {
+            runOnUiThread {
+                try {
+                    exoPlayer?.stop()
+                    exoPlayer?.release()
+                    exoPlayer = null
+                } catch (_: Exception) {}
+                finishAffinity()
+            }
+        }
+
+        @JavascriptInterface
         fun clearSwCache() {
             runOnUiThread {
                 swVideoChannelKeys.clear()
@@ -650,7 +693,11 @@ class MainActivity : AppCompatActivity() {
                 currentPlaySeq++
                 isPlayingActive = true
                 currentPlayUrl = url
-                val wantSw = swVideoChannelKeys.contains(channelKeyFromUrl(url))
+                val wantSw = when (videoDecoderMode) {
+                    "sw" -> true
+                    "hw" -> false
+                    else -> swVideoChannelKeys.contains(channelKeyFromUrl(url))
+                }
                 playInternal(url, preferSoftwareVideo = wantSw)
             }
         }
