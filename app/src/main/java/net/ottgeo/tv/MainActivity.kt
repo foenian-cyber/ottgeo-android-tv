@@ -173,7 +173,7 @@ class MainActivity : AppCompatActivity() {
         )
         val vlc = LibVLC(this, args)
         val mp = MediaPlayer(vlc)
-        mp.attachViews(vlcLayout, null, false, false)
+        mp.attachViews(vlcLayout, null, false, true)
 
         mp.setEventListener { event ->
             when (event.type) {
@@ -318,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.0.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.0.1"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
