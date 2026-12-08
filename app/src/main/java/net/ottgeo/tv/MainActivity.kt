@@ -42,7 +42,6 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -82,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private var currentPlaySeq: Int = 0
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
     private var preferredAudioLang: String = ""
+    private var lastAspectRatio: Float = 0f
     private val swVideoChannelKeys = HashSet<String>()
 
     @Volatile private var cachedBufferSec: Double = 0.0
@@ -112,7 +112,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
         private const val PREFS_NAME = "ottgeo_prefs"
-        private const val KEY_SW_VIDEO = "sw_video_keys_v2"
+        private const val KEY_SW_VIDEO = "sw_video_keys_v3"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
     }
 
@@ -278,7 +278,7 @@ class MainActivity : AppCompatActivity() {
 
         val renderersFactory = DefaultRenderersFactory(this)
             // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all Android TV boxes & phones
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .setAllowedVideoJoiningTimeMs(5000L)
 
@@ -314,7 +314,7 @@ class MainActivity : AppCompatActivity() {
         trackSelector.setParameters(tsParams)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 15000, 1200, 2000)
+            .setBufferDurationsMs(5000, 25000, 3333, 5000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -323,21 +323,14 @@ class MainActivity : AppCompatActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        val liveSpeedControl = DefaultLivePlaybackSpeedControl.Builder()
-            .setFallbackMinPlaybackSpeed(0.97f)
-            .setFallbackMaxPlaybackSpeed(1.03f)
-            .build()
-
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
-            .setLivePlaybackSpeedControl(liveSpeedControl)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
         player.setAudioAttributes(audioAttrs, true)
         player.setWakeMode(C.WAKE_MODE_NETWORK)
-        player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
         player.setVideoSurfaceView(exoSurfaceView)
 
         player.addListener(object : Player.Listener {
@@ -349,10 +342,7 @@ class MainActivity : AppCompatActivity() {
                 val vs = player.videoSize
                 val w = if (vs.width > 0) vs.width else 1920
                 val h = if (vs.height > 0) vs.height else 1080
-                if (vs.width > 0 && vs.height > 0) {
-                    val ratio = (vs.width.toFloat() * vs.pixelWidthHeightRatio) / vs.height.toFloat()
-                    if (ratio > 0f) videoAspectFrame.setAspectRatio(ratio)
-                }
+
                 evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
                 evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
             }
@@ -361,7 +351,10 @@ class MainActivity : AppCompatActivity() {
                 if (!isPlayingActive) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
-                    if (ratio > 0f) videoAspectFrame.setAspectRatio(ratio)
+                    if (ratio > 0f && kotlin.math.abs(ratio - lastAspectRatio) > 0.01f) {
+                        lastAspectRatio = ratio
+                        videoAspectFrame.setAspectRatio(ratio)
+                    }
                     if (firstFrameRendered) {
                         evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady(${videoSize.width},${videoSize.height});")
                     }
@@ -519,7 +512,6 @@ class MainActivity : AppCompatActivity() {
             cleanParams.setPreferredAudioLanguage(preferredAudioLang)
         }
         player.trackSelectionParameters = cleanParams.build()
-        player.setVideoSurfaceView(exoSurfaceView)
         player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
@@ -540,7 +532,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.3.2"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.0"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
