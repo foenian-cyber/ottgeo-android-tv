@@ -3,10 +3,14 @@ package net.ottgeo.tv
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -34,7 +38,6 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -43,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var libVLC: LibVLC? = null
     private var vlcPlayer: MediaPlayer? = null
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     private var isPipMode = false
     private var isPlayingActive = false
@@ -54,10 +59,23 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var cachedBufferSec: Double = 0.0
     @Volatile private var cachedFps: Float = 0f
+    @Volatile private var cachedAudioTracksJson: String = "[]"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hwFreezeCheckRunnable = Runnable {
         checkHardwareDecoderHang()
+    }
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (isPlayingActive) {
+                try { vlcPlayer?.pause() } catch (_: Exception) {}
+            }
+        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            if (isPlayingActive) {
+                try { vlcPlayer?.play() } catch (_: Exception) {}
+            }
+        }
     }
 
     companion object {
@@ -92,6 +110,39 @@ class MainActivity : AppCompatActivity() {
         return url.substringBefore("?").lowercase()
     }
 
+    private fun requestAudioFocusSafe() {
+        try {
+            val am = audioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonAudioFocusSafe() {
+        try {
+            val am = audioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
+        } catch (_: Exception) {}
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -100,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         hideSystemBars()
 
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         rootContainer = findViewById(R.id.root_container)
         vlcLayout = findViewById(R.id.vlc_video_layout)
         webView = findViewById(R.id.web_view)
@@ -152,7 +204,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (isInPictureInPictureMode) {
+        if (isInPictureInPictureMode && isPlayingActive) {
             webView.visibility = View.GONE
             applyPipBounds(false)
         } else {
@@ -161,18 +213,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshCachedAudioTracks(mp: MediaPlayer) {
+        try {
+            val arr = JSONArray()
+            val activeId = mp.audioTrack
+            val tracks = mp.audioTracks
+            if (tracks != null) {
+                for (t in tracks) {
+                    if (t.id == -1) continue
+                    val obj = JSONObject()
+                    obj.put("lang", "")
+                    obj.put("label", t.name ?: "")
+                    obj.put("active", t.id == activeId)
+                    arr.put(obj)
+                }
+            }
+            cachedAudioTracksJson = arr.toString()
+        } catch (_: Exception) {}
+    }
+
     private fun initVlcPlayer() {
+        // Live IPTV optimized VLC flags (matching OTT-Play / DRM-Play behavior: drop late frames, fast reconnect, zero forced CPU yadif)
         val args = arrayListOf(
-            "--no-drop-late-frames",
-            "--no-skip-frames",
-            "--network-caching=2500",
-            "--live-caching=2500",
+            "--drop-late-frames",
+            "--skip-frames",
+            "--network-caching=1800",
+            "--live-caching=1800",
+            "--clock-jitter=0",
+            "--clock-synchro=0",
             "--http-reconnect",
             "--http-user-agent=OTT-Play/1.0",
             "--avcodec-fast"
         )
         val vlc = LibVLC(this, args)
         val mp = MediaPlayer(vlc)
+        // useTextureView = true ensures 100% reliable compositing behind transparent WebView on Android 7-16 (Phone, TV & Box)
         mp.attachViews(vlcLayout, null, false, true)
 
         mp.setEventListener { event ->
@@ -186,10 +261,14 @@ class MainActivity : AppCompatActivity() {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
                     }
                 }
+                MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESSelected -> {
+                    if (isPlayingActive) refreshCachedAudioTracks(mp)
+                }
                 MediaPlayer.Event.Vout -> {
                     if (event.voutCount > 0 && isPlayingActive) {
                         videoOutReady = true
                         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                        refreshCachedAudioTracks(mp)
                         var w = 1920
                         var h = 1080
                         try {
@@ -210,6 +289,7 @@ class MainActivity : AppCompatActivity() {
                 MediaPlayer.Event.Playing -> {
                     if (isPlayingActive) {
                         cachedBufferSec = 3.0
+                        refreshCachedAudioTracks(mp)
                         if (videoOutReady) {
                             var w = 0
                             var h = 0
@@ -226,6 +306,7 @@ class MainActivity : AppCompatActivity() {
                     if (isPlayingActive && !videoOutReady && mp.time > 300L) {
                         videoOutReady = true
                         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                        refreshCachedAudioTracks(mp)
                         var w = 1920
                         var h = 1080
                         try {
@@ -286,16 +367,19 @@ class MainActivity : AppCompatActivity() {
         usingSoftwareVideo = !enableHw
         cachedBufferSec = 0.0
         cachedFps = 0f
+        cachedAudioTracksJson = "[]"
 
+        requestAudioFocusSafe()
         try { mp.stop() } catch (_: Exception) {}
 
         val media = Media(vlc, Uri.parse(url))
         media.setHWDecoderEnabled(enableHw, false)
-        media.addOption(":network-caching=2500")
-        media.addOption(":live-caching=2500")
+        media.addOption(":network-caching=1800")
+        media.addOption(":live-caching=1800")
         media.addOption(":http-reconnect")
-        media.addOption(":deinterlace=1")
-        media.addOption(":deinterlace-mode=yadif")
+        if (!enableHw) {
+            media.addOption(":deinterlace=-1")
+        }
         mp.media = media
         media.release()
         mp.play()
@@ -318,7 +402,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.0.1"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.0.2"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -390,6 +474,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+        abandonAudioFocusSafe()
         try {
             vlcPlayer?.stop()
             vlcPlayer?.detachViews()
@@ -406,6 +491,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isTv(): Boolean {
             return isTelevisionDevice()
+        }
+
+        @JavascriptInterface
+        fun getEngineName(): String {
+            return "VLC"
         }
 
         @JavascriptInterface
@@ -442,6 +532,8 @@ class MainActivity : AppCompatActivity() {
                 currentPlayUrl = ""
                 cachedBufferSec = 0.0
                 cachedFps = 0f
+                cachedAudioTracksJson = "[]"
+                abandonAudioFocusSafe()
                 try { vlcPlayer?.stop() } catch (_: Exception) {}
             }
         }
@@ -456,6 +548,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun resume() {
             runOnUiThread {
+                requestAudioFocusSafe()
                 try { vlcPlayer?.play() } catch (_: Exception) {}
             }
         }
@@ -488,28 +581,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAudioTracks(): String {
-            val arr = JSONArray()
-            val latch = java.util.concurrent.CountDownLatch(1)
-            runOnUiThread {
-                val mp = vlcPlayer
-                if (mp != null) {
-                    val activeId = mp.audioTrack
-                    val tracks = mp.audioTracks
-                    if (tracks != null) {
-                        for (t in tracks) {
-                            if (t.id == -1) continue
-                            val obj = JSONObject()
-                            obj.put("lang", "")
-                            obj.put("label", t.name ?: "")
-                            obj.put("active", t.id == activeId)
-                            arr.put(obj)
-                        }
-                    }
-                }
-                latch.countDown()
-            }
-            try { latch.await(200, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-            return arr.toString()
+            return cachedAudioTracksJson
         }
 
         @JavascriptInterface
@@ -522,6 +594,7 @@ class MainActivity : AppCompatActivity() {
                     if (t.id == -1) continue
                     if (cur == index) {
                         mp.audioTrack = t.id
+                        refreshCachedAudioTracks(mp)
                         return@runOnUiThread
                     }
                     cur++
