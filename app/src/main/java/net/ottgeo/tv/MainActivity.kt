@@ -96,6 +96,30 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
+        private const val PREFS_NAME = "ottgeo_prefs"
+        private const val KEY_SW_VIDEO = "sw_video_keys"
+    }
+
+    private fun loadSwVideoKeys() {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            val saved = prefs.getStringSet(KEY_SW_VIDEO, null)
+            if (saved != null) swVideoChannelKeys.addAll(saved)
+        } catch (_: Exception) {}
+    }
+
+    private fun saveSwVideoKeys() {
+        try {
+            if (swVideoChannelKeys.size > 120) {
+                val trimmed = swVideoChannelKeys.take(100)
+                swVideoChannelKeys.clear()
+                swVideoChannelKeys.addAll(trimmed)
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putStringSet(KEY_SW_VIDEO, HashSet(swVideoChannelKeys))
+                .apply()
+        } catch (_: Exception) {}
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -108,8 +132,10 @@ class MainActivity : AppCompatActivity() {
 
         rootContainer = findViewById(R.id.root_container)
         playerView = findViewById(R.id.player_view)
+        playerView.visibility = View.INVISIBLE
         webView = findViewById(R.id.web_view)
 
+        loadSwVideoKeys()
         initDataSource()
         initExoPlayer(preferSoftwareVideo = false)
         initWebView()
@@ -318,6 +344,7 @@ class MainActivity : AppCompatActivity() {
         val url = currentPlayUrl
         if (url.isEmpty() || !isPlayingActive) return
         swVideoChannelKeys.add(channelKeyFromUrl(url))
+        saveSwVideoKeys()
         evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
         initExoPlayer(preferSoftwareVideo = true)
         prepareAndPlayInternal(url)
@@ -366,7 +393,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.3.3"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/1.3.5"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -448,11 +475,25 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun clearSwCache() {
+            runOnUiThread {
+                swVideoChannelKeys.clear()
+                try {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .remove(KEY_SW_VIDEO)
+                        .apply()
+                } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
         fun play(url: String) {
             runOnUiThread {
                 currentPlaySeq++
                 isPlayingActive = true
                 currentPlayUrl = url
+                playerView.visibility = View.VISIBLE
                 val wantSw = swVideoChannelKeys.contains(channelKeyFromUrl(url))
                 if (exoPlayer == null || usingSoftwareVideo != wantSw) {
                     initExoPlayer(preferSoftwareVideo = wantSw)
@@ -472,6 +513,7 @@ class MainActivity : AppCompatActivity() {
                 cachedFps = 0f
                 exoPlayer?.stop()
                 exoPlayer?.clearMediaItems()
+                playerView.visibility = View.INVISIBLE
             }
         }
 
