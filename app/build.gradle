@@ -19,10 +19,22 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            def ksFile = file("ottgeo-release.jks")
+            if (ksFile.exists()) {
+                storeFile ksFile
+                storePassword System.getenv("OTTGEO_KEYSTORE_PASS") ?: ""
+                keyAlias "ottgeo"
+                keyPassword System.getenv("OTTGEO_KEYSTORE_PASS") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig file("ottgeo-release.jks").exists() ? signingConfigs.release : signingConfigs.debug
         }
     }
 
