@@ -46,6 +46,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -88,6 +89,11 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cachedBufferSec: Double = 0.0
     @Volatile private var cachedFps: Float = 0f
     @Volatile private var cachedAudioTracksJson: String = "[]"
+    private var flussonicBaseVariantUrl: String = ""
+    private var flussonicAudioIds: List<String> = emptyList()
+    private var flussonicTracksSnapshot: JSONArray? = null
+    private var flussonicActiveIdx: Int = 0
+    private var isFlussonicTrackReload: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hwFreezeCheckRunnable = Runnable {
@@ -468,8 +474,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun extractFlussonicAudioId(urlStr: String?, labelStr: String?, idx: Int): String {
+        val u = urlStr ?: ""
+        val mu = Regex("tracks-(a\\d+)", RegexOption.IGNORE_CASE).find(u)
+        if (mu != null) return mu.groupValues[1].lowercase()
+        val l = labelStr ?: ""
+        val ml = Regex("\\b(a\\d+)\\b", RegexOption.IGNORE_CASE).find(l)
+        if (ml != null) return ml.groupValues[1].lowercase()
+        return "a${idx + 1}"
+    }
+
     private fun refreshCachedAudioTracks(player: ExoPlayer) {
         try {
+            // If playing a direct Flussonic tracks-v1aX reload, preserve the full master audio track list
+            val snap = flussonicTracksSnapshot
+            if (isFlussonicTrackReload && snap != null && snap.length() > 1) {
+                val out = JSONArray()
+                for (k in 0 until snap.length()) {
+                    val orig = snap.getJSONObject(k)
+                    val copy = JSONObject(orig.toString())
+                    copy.put("active", k == flussonicActiveIdx)
+                    out.put(copy)
+                }
+                cachedAudioTracksJson = out.toString()
+                return
+            }
+
             val arr = JSONArray()
             val groups = player.currentTracks.groups
             for (g in groups) {
@@ -487,6 +517,38 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             cachedAudioTracksJson = arr.toString()
+
+            // Detect Flussonic mixed-muxed master manifest (tracks-v1a1/mono.m3u8 + #EXT-X-MEDIA tracks-a2/a3)
+            val hlsManifest = player.currentManifest as? HlsManifest
+            val mvp = hlsManifest?.multivariantPlaylist
+            if (mvp != null && mvp.variants.isNotEmpty() && mvp.audios.size > 1) {
+                val vUrl = mvp.variants[0].url.toString()
+                if (Regex("tracks-v\\d+a\\d+", RegexOption.IGNORE_CASE).containsMatchIn(vUrl)) {
+                    flussonicBaseVariantUrl = vUrl
+                    val ids = ArrayList<String>()
+                    val snapArr = JSONArray()
+                    for (ai in mvp.audios.indices) {
+                        val aud = mvp.audios[ai]
+                        val aUrl = aud.url?.toString() ?: ""
+                        val aLabel = aud.format.label ?: aud.name ?: ""
+                        val aLang = aud.format.language ?: ""
+                        ids.add(extractFlussonicAudioId(aUrl, aLabel, ai))
+                        val o = JSONObject()
+                        o.put("lang", aLang)
+                        o.put("label", aLabel)
+                        o.put("codec", formatAudioCodecName(aud.format.sampleMimeType, aud.format.codecs).ifEmpty { "AAC" })
+                        o.put("channels", formatChannelLayout(aud.format.channelCount))
+                        o.put("bitrateKbps", if (aud.format.bitrate > 0) (aud.format.bitrate / 1000) else 0)
+                        o.put("active", ai == flussonicActiveIdx)
+                        snapArr.put(o)
+                    }
+                    flussonicAudioIds = ids
+                    flussonicTracksSnapshot = snapArr
+                    if (arr.length() <= 1 && snapArr.length() > 1) {
+                        cachedAudioTracksJson = snapArr.toString()
+                    }
+                }
+            }
         } catch (_: Exception) {}
     }
 
@@ -559,7 +621,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.4"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.5"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -716,6 +778,11 @@ class MainActivity : AppCompatActivity() {
                 currentPlaySeq++
                 isPlayingActive = true
                 currentPlayUrl = url
+                flussonicBaseVariantUrl = ""
+                flussonicAudioIds = emptyList()
+                flussonicTracksSnapshot = null
+                flussonicActiveIdx = 0
+                isFlussonicTrackReload = false
                 val wantSw = when (videoDecoderMode) {
                     "sw" -> true
                     "hw" -> false
@@ -803,6 +870,20 @@ class MainActivity : AppCompatActivity() {
         fun setAudioTrack(index: Int) {
             runOnUiThread {
                 val player = exoPlayer ?: return@runOnUiThread
+                // Flussonic mixed-muxed fast switch: tracks-v1a1/mono.m3u8 -> tracks-v1a2/mono.m3u8 (guaranteed real audio!)
+                if (flussonicBaseVariantUrl.isNotEmpty() && index >= 0 && index < flussonicAudioIds.size) {
+                    val targetAid = flussonicAudioIds[index]
+                    val targetUrl = flussonicBaseVariantUrl.replace(
+                        Regex("tracks-v(\\d+)a\\d+", RegexOption.IGNORE_CASE)
+                    ) { mr -> "tracks-v${mr.groupValues[1]}$targetAid" }
+                    flussonicActiveIdx = index
+                    isFlussonicTrackReload = true
+                    currentPlayUrl = targetUrl
+                    refreshCachedAudioTracks(player)
+                    evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                    playInternal(targetUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+                    return@runOnUiThread
+                }
                 val groups = player.currentTracks.groups
                 var cur = 0
                 for (g in groups) {
