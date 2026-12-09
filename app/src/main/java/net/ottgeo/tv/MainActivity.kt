@@ -33,7 +33,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -41,26 +40,19 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
-import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.PlayerId
-import androidx.media3.exoplayer.hls.BundledHlsMediaChunkExtractor
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
-import androidx.media3.exoplayer.hls.HlsExtractorFactory
-import androidx.media3.exoplayer.hls.HlsMediaChunkExtractor
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
-import androidx.media3.extractor.ts.TsExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
@@ -188,58 +180,6 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    /**
-     * TiviMate-style IPTV HLS ExtractorFactory:
-     * Standard DefaultHlsExtractorFactory uses TsExtractor.MODE_HLS which maps trackId by streamType,
-     * colliding muxed multi-language audio PIDs inside .ts chunks (ExoPlayer #2014).
-     * For MPEG-TS chunks we use TsExtractor.MODE_SINGLE_PMT (trackId = elementaryPid) so every
-     * muxed audio language PID is exposed and switchable; non-TS chunks (fMP4/AAC/MP3/WebVTT) delegate to DefaultHlsExtractorFactory.
-     */
-    private class IptvHlsExtractorFactory(
-        private val tsFlags: Int
-    ) : HlsExtractorFactory {
-        private val fallback = DefaultHlsExtractorFactory(tsFlags, false)
-
-        @Suppress("DEPRECATION")
-        override fun createExtractor(
-            uri: Uri,
-            format: Format,
-            muxedCaptionFormats: List<Format>?,
-            timestampAdjuster: TimestampAdjuster,
-            responseHeaders: Map<String, List<String>>,
-            sniffingExtractorInput: ExtractorInput,
-            playerId: PlayerId
-        ): HlsMediaChunkExtractor {
-            val tsExtractor = TsExtractor(
-                TsExtractor.MODE_SINGLE_PMT,
-                timestampAdjuster,
-                DefaultTsPayloadReaderFactory(tsFlags, muxedCaptionFormats ?: emptyList()),
-                TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES
-            )
-            val isTs = try {
-                tsExtractor.sniff(sniffingExtractorInput)
-            } catch (_: Exception) {
-                false
-            } finally {
-                try {
-                    sniffingExtractorInput.resetPeekPosition()
-                } catch (_: Exception) {}
-            }
-            if (isTs) {
-                return BundledHlsMediaChunkExtractor(tsExtractor, format, timestampAdjuster)
-            }
-            return fallback.createExtractor(
-                uri,
-                format,
-                muxedCaptionFormats,
-                timestampAdjuster,
-                responseHeaders,
-                sniffingExtractorInput,
-                playerId
-            )
-        }
-    }
-
     private fun expandAudioLangCodes(code: String): Array<String> {
         return when (code.trim().lowercase()) {
             "ka", "kat", "geo" -> arrayOf("ka", "kat", "geo")
@@ -265,14 +205,13 @@ class MainActivity : AppCompatActivity() {
         // Broadcast IPTV TS flag: FLAG_ALLOW_NON_IDR_KEYFRAMES only (matches OTT-Play; avoids AUD frame-boundary stalls on interlaced IPTV)
         val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
 
-        val hlsExtractorFactory = IptvHlsExtractorFactory(tsFlags)
+        val hlsExtractorFactory = DefaultHlsExtractorFactory(tsFlags, false)
         val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
         val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
 
-        // allowChunklessPreparation(false) forces Media3 to inspect the first .ts chunk PMT and expose all muxed audio PIDs
         hlsMediaSourceFactory = HlsMediaSource.Factory(httpFactory)
             .setExtractorFactory(hlsExtractorFactory)
-            .setAllowChunklessPreparation(false)
+            .setAllowChunklessPreparation(true)
             .setLoadErrorHandlingPolicy(errorPolicy)
 
         defaultMediaSourceFactory = DefaultMediaSourceFactory(httpFactory, tsExtractorsFactory)
@@ -463,6 +402,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     Player.STATE_READY -> {
                         refreshCachedAudioTracks(player)
+                        evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
@@ -619,7 +559,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.3"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.4"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
