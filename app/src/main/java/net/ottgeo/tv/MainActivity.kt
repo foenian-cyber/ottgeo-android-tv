@@ -145,7 +145,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_SW_VIDEO = "sw_video_keys_v3"
         private const val KEY_DEC_MODE = "video_dec_mode"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
-        private const val APK_UPDATE_URL = "http://ottgeo.net/ottgeo.apk"
+        private const val APK_UPDATE_URL = "https://ottgeo.net/ottgeo.apk"
         private const val KEY_UPD_BASE_VER = "apk_upd_base_ver"
         private const val KEY_UPD_BASE_SIG = "apk_upd_base_sig"
     }
