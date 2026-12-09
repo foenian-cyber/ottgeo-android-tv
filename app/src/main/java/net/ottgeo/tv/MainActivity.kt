@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.pm.ActivityInfo
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
@@ -28,6 +30,8 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -57,7 +61,13 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -78,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var tsManualAudioSelected: Boolean = false
     @Volatile private var tsSegmentInspected: Boolean = false
     @Volatile private var currentPlayIsHls: Boolean = false
+    @Volatile private var isApkDownloading: Boolean = false
+    @Volatile private var pendingInstallApk: File? = null
     private val tsCrcTable: IntArray = IntArray(256).apply {
         for (i in 0 until 256) {
             var c = i shl 24
@@ -133,6 +145,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_SW_VIDEO = "sw_video_keys_v3"
         private const val KEY_DEC_MODE = "video_dec_mode"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
+        private const val APK_UPDATE_URL = "http://ottgeo.net/ottgeo.apk"
+        private const val KEY_UPD_BASE_VER = "apk_upd_base_ver"
+        private const val KEY_UPD_BASE_SIG = "apk_upd_base_sig"
     }
 
     private fun loadSwVideoKeys() {
@@ -773,7 +788,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.9"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.5.0"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -843,9 +858,64 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        val pendingApk = pendingInstallApk
+        if (pendingApk != null && pendingApk.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                pendingInstallApk = null
+                launchApkInstaller(pendingApk)
+            }
+        }
         if (isPlayingActive) {
             setNativeVideoLayerActive(true)
             try { exoPlayer?.play() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseHttpDateMs(headerVal: String?): Long {
+        if (headerVal.isNullOrBlank()) return 0L
+        val formats = arrayOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        )
+        for (fmt in formats) {
+            try {
+                val sdf = SimpleDateFormat(fmt, Locale.US)
+                sdf.timeZone = TimeZone.getTimeZone("GMT")
+                val d = sdf.parse(headerVal.trim())
+                if (d != null) return d.time
+            } catch (_: Exception) {}
+        }
+        return 0L
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                pendingInstallApk = apkFile
+                val msg = JSONObject.quote("ჩართეთ „უცნობი აპების ინსტალაცია“ OTT Georgia-სთვის")
+                evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(100,$msg,false);")
+                val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(permIntent)
+                return
+            }
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(APK_UPDATE_URL))
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(fallback)
+            } catch (_: Exception) {
+                val err = JSONObject.quote("ინსტალატორის გახსნა ვერ მოხერხდა")
+                evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
+            }
         }
     }
 
@@ -897,6 +967,142 @@ class MainActivity : AppCompatActivity() {
                     playInternal(currentPlayUrl, preferSoftwareVideo = wantSw)
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun getAppVersion(): String {
+            return try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.0"
+            } catch (_: Exception) {
+                "2.5.0"
+            }
+        }
+
+        @JavascriptInterface
+        fun checkApkUpdate() {
+            val client = okHttpClient ?: return
+            Thread {
+                try {
+                    val req = Request.Builder()
+                        .url(APK_UPDATE_URL)
+                        .head()
+                        .header("Cache-Control", "no-cache")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@Thread
+                        val lastModHeader = resp.header("Last-Modified") ?: ""
+                        val etagHeader = (resp.header("ETag") ?: "").trim()
+                        val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        val serverLastModMs = parseHttpDateMs(lastModHeader)
+
+                        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+                        val installedAtMs = pkgInfo.lastUpdateTime
+                        val curVerCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
+
+                        val rawSig = "$lastModHeader|$etagHeader|$contentLen"
+                        val fallbackSig = "$etagHeader|$contentLen"
+                        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+
+                        val hasUpdate: Boolean = if (installedAtMs > 1_700_000_000_000L && serverLastModMs > 1_700_000_000_000L) {
+                            // 5-minute safety margin prevents false positives right after upload/install
+                            serverLastModMs > installedAtMs + 300_000L
+                        } else if (fallbackSig != "|-1" && fallbackSig != "|") {
+                            val savedVer = prefs.getLong(KEY_UPD_BASE_VER, -1L)
+                            val savedSig = prefs.getString(KEY_UPD_BASE_SIG, "") ?: ""
+                            if (savedVer != curVerCode || savedSig.isEmpty()) {
+                                prefs.edit()
+                                    .putLong(KEY_UPD_BASE_VER, curVerCode)
+                                    .putString(KEY_UPD_BASE_SIG, fallbackSig)
+                                    .apply()
+                                false
+                            } else {
+                                savedSig != fallbackSig
+                            }
+                        } else {
+                            false
+                        }
+
+                        val sizeMb = if (contentLen > 0L) String.format(Locale.US, "%.1f", contentLen / (1024.0 * 1024.0)) else ""
+                        val jsSize = JSONObject.quote(sizeMb)
+                        val jsSig = JSONObject.quote(rawSig)
+                        evalJs("if(window.onAndroidApkUpdateAvailable)onAndroidApkUpdateAvailable($hasUpdate,$jsSize,$jsSig);")
+                    }
+                } catch (_: Exception) {}
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun startApkUpdate() {
+            if (isApkDownloading) return
+            val client = okHttpClient ?: return
+            isApkDownloading = true
+            Thread {
+                try {
+                    val req = Request.Builder()
+                        .url(APK_UPDATE_URL)
+                        .header("Cache-Control", "no-cache")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        val body = resp.body
+                        if (!resp.isSuccessful || body == null) {
+                            val err = JSONObject.quote("სერვერიდან ფაილის გადმოწერა ვერ მოხერხდა (${resp.code})")
+                            evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
+                            return@Thread
+                        }
+                        val total = body.contentLength()
+                        val updDir = File(cacheDir, "updates")
+                        if (!updDir.exists()) updDir.mkdirs()
+                        val apkFile = File(updDir, "ottgeo-update.apk")
+                        val tmpFile = File(updDir, "ottgeo-update.tmp")
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(tmpFile).use { output ->
+                                val buf = ByteArray(16384)
+                                var readTotal = 0L
+                                var lastPct = -1
+                                var n: Int
+                                while (input.read(buf).also { n = it } != -1) {
+                                    output.write(buf, 0, n)
+                                    readTotal += n
+                                    if (total > 0L) {
+                                        val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 99)
+                                        if (pct >= lastPct + 3 || pct == 99) {
+                                            lastPct = pct
+                                            val st = JSONObject.quote("გადმოწერა: $pct%")
+                                            evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress($pct,$st,false);")
+                                        }
+                                    }
+                                }
+                                output.flush()
+                            }
+                        }
+
+                        // Verify valid APK (ZIP magic bytes PK + minimum 1 MB size)
+                        val validApk = tmpFile.length() > 1_000_000L && tmpFile.inputStream().use {
+                            it.read() == 0x50 && it.read() == 0x4B
+                        }
+                        if (!validApk) {
+                            tmpFile.delete()
+                            val err = JSONObject.quote("ფაილი დაზიანებულია — სცადეთ მოგვიანებით")
+                            evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
+                            return@Thread
+                        }
+                        if (apkFile.exists()) apkFile.delete()
+                        tmpFile.renameTo(apkFile)
+
+                        val doneMsg = JSONObject.quote("გადმოწერა დასრულდა — იხსნება ინსტალატორი...")
+                        evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(100,$doneMsg,false);")
+                        runOnUiThread {
+                            launchApkInstaller(apkFile)
+                        }
+                    }
+                } catch (_: Exception) {
+                    val err = JSONObject.quote("ქსელის შეცდომა გადმოწერისას")
+                    evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
+                } finally {
+                    isApkDownloading = false
+                }
+            }.start()
         }
 
         @JavascriptInterface
