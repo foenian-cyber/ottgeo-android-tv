@@ -46,7 +46,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
-import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -56,7 +55,9 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.ConnectionPool
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -71,6 +72,21 @@ class MainActivity : AppCompatActivity() {
 
     private var exoPlayer: ExoPlayer? = null
     private var okHttpClient: OkHttpClient? = null
+    private var hlsOkHttpClient: OkHttpClient? = null
+    @Volatile private var tsMuxedLangs: List<String> = emptyList()
+    @Volatile private var tsActiveAudioIdx: Int = 0
+    @Volatile private var tsManualAudioSelected: Boolean = false
+    @Volatile private var tsSegmentInspected: Boolean = false
+    @Volatile private var currentPlayIsHls: Boolean = false
+    private val tsCrcTable: IntArray = IntArray(256).apply {
+        for (i in 0 until 256) {
+            var c = i shl 24
+            for (j in 0 until 8) {
+                c = if ((c and Int.MIN_VALUE) != 0) ((c shl 1) xor 0x04C11DB7) else (c shl 1)
+            }
+            this[i] = c
+        }
+    }
     private var hlsMediaSourceFactory: HlsMediaSource.Factory? = null
     private var defaultMediaSourceFactory: DefaultMediaSourceFactory? = null
     private var playerUsesSoftwareVideo = false
@@ -81,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var currentPlayUrl: String = ""
     private var currentPlaySeq: Int = 0
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
-    private var preferredAudioLang: String = ""
+    @Volatile private var preferredAudioLang: String = "rus"
     private var lastAspectRatio: Float = 0f
     private var videoDecoderMode: String = "auto"
     private val swVideoChannelKeys = HashSet<String>()
@@ -89,11 +105,6 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cachedBufferSec: Double = 0.0
     @Volatile private var cachedFps: Float = 0f
     @Volatile private var cachedAudioTracksJson: String = "[]"
-    private var flussonicBaseVariantUrl: String = ""
-    private var flussonicAudioIds: List<String> = emptyList()
-    private var flussonicTracksSnapshot: JSONArray? = null
-    private var flussonicActiveIdx: Int = 0
-    private var isFlussonicTrackReload: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hwFreezeCheckRunnable = Runnable {
@@ -165,13 +176,18 @@ class MainActivity : AppCompatActivity() {
         exoSurfaceView = findViewById(R.id.exo_surface_view)
         webView = findViewById(R.id.web_view)
 
+        val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
         okHttpClient = OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectionPool(sharedPool)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
+            .build()
+
+        hlsOkHttpClient = okHttpClient!!.newBuilder()
+            .addInterceptor(createTsAudioPidInterceptor())
             .build()
 
         initMediaSourceFactories()
@@ -186,26 +202,10 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun expandAudioLangCodes(code: String): Array<String> {
-        return when (code.trim().lowercase()) {
-            "ka", "kat", "geo" -> arrayOf("ka", "kat", "geo")
-            "ru", "rus" -> arrayOf("ru", "rus")
-            "en", "eng" -> arrayOf("en", "eng")
-            "tr", "tur" -> arrayOf("tr", "tur")
-            "uk", "ukr" -> arrayOf("uk", "ukr")
-            "az", "aze" -> arrayOf("az", "aze")
-            "hy", "hye", "arm" -> arrayOf("hy", "hye", "arm")
-            "de", "deu", "ger" -> arrayOf("de", "deu", "ger")
-            "fr", "fra", "fre" -> arrayOf("fr", "fra", "fre")
-            "es", "spa" -> arrayOf("es", "spa")
-            "it", "ita" -> arrayOf("it", "ita")
-            "ar", "ara" -> arrayOf("ar", "ara")
-            else -> if (code.isNotBlank()) arrayOf(code.trim().lowercase()) else emptyArray()
-        }
-    }
-
     private fun initMediaSourceFactories() {
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient!!)
+        val rawHttpFactory = OkHttpDataSource.Factory(okHttpClient!!)
+            .setUserAgent(USER_AGENT)
+        val hlsHttpFactory = OkHttpDataSource.Factory(hlsOkHttpClient!!)
             .setUserAgent(USER_AGENT)
 
         // Broadcast IPTV TS flag: FLAG_ALLOW_NON_IDR_KEYFRAMES only (matches OTT-Play; avoids AUD frame-boundary stalls on interlaced IPTV)
@@ -215,12 +215,12 @@ class MainActivity : AppCompatActivity() {
         val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
         val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
 
-        hlsMediaSourceFactory = HlsMediaSource.Factory(httpFactory)
+        hlsMediaSourceFactory = HlsMediaSource.Factory(hlsHttpFactory)
             .setExtractorFactory(hlsExtractorFactory)
             .setAllowChunklessPreparation(true)
             .setLoadErrorHandlingPolicy(errorPolicy)
 
-        defaultMediaSourceFactory = DefaultMediaSourceFactory(httpFactory, tsExtractorsFactory)
+        defaultMediaSourceFactory = DefaultMediaSourceFactory(rawHttpFactory, tsExtractorsFactory)
             .setLoadErrorHandlingPolicy(errorPolicy)
     }
 
@@ -330,16 +330,12 @@ class MainActivity : AppCompatActivity() {
         val trackSelector = DefaultTrackSelector(this)
         val tsParams = trackSelector.buildUponParameters()
             .setExceedVideoConstraintsIfNecessary(true)
-            .setExceedAudioConstraintsIfNecessary(true)
             .setExceedRendererCapabilitiesIfNecessary(true)
             .setAllowAudioMixedMimeTypeAdaptiveness(true)
             .setAllowAudioMixedSampleRateAdaptiveness(true)
             .setAllowAudioMixedChannelCountAdaptiveness(true)
             .setAllowVideoMixedMimeTypeAdaptiveness(true)
             .setAllowVideoNonSeamlessAdaptiveness(true)
-        if (preferredAudioLang.isNotEmpty()) {
-            tsParams.setPreferredAudioLanguages(*expandAudioLangCodes(preferredAudioLang))
-        }
         trackSelector.setParameters(tsParams)
 
         // Aggressive IPTV segment pre-download (15s min / 60s max forward buffer, 2s fast-start zap, 4.5s rebuffer cushion, 10s back-buffer)
@@ -408,7 +404,6 @@ class MainActivity : AppCompatActivity() {
                     }
                     Player.STATE_READY -> {
                         refreshCachedAudioTracks(player)
-                        evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
@@ -474,32 +469,218 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractFlussonicAudioId(urlStr: String?, labelStr: String?, idx: Int): String {
-        val u = urlStr ?: ""
-        val mu = Regex("tracks-(a\\d+)", RegexOption.IGNORE_CASE).find(u)
-        if (mu != null) return mu.groupValues[1].lowercase()
-        val l = labelStr ?: ""
-        val ml = Regex("\\b(a\\d+)\\b", RegexOption.IGNORE_CASE).find(l)
-        if (ml != null) return ml.groupValues[1].lowercase()
-        return "a${idx + 1}"
+    private fun mpegTsCrc32(bytes: ByteArray, start: Int, len: Int): Int {
+        var crc = -1
+        for (i in 0 until len) {
+            val idx = ((crc ushr 24) xor (bytes[start + i].toInt() and 0xFF)) and 0xFF
+            crc = (crc shl 8) xor tsCrcTable[idx]
+        }
+        return crc
+    }
+
+    private fun isTsAudioStreamType(st: Int): Boolean {
+        return st == 0x0F || st == 0x03 || st == 0x04 || st == 0x11 || st == 0x81 || st == 0x87
+    }
+
+    private fun matchLangPref(iso3: String, pref: String): Boolean {
+        val a = iso3.trim().lowercase()
+        val p = pref.trim().lowercase()
+        if (a.isEmpty() || p.isEmpty()) return false
+        if (a == p || a.startsWith(p) || p.startsWith(a)) return true
+        val map = mapOf(
+            "ru" to "rus", "rus" to "ru",
+            "en" to "eng", "eng" to "en",
+            "uk" to "ukr", "ukr" to "uk",
+            "ka" to "geo", "geo" to "ka", "kat" to "ka",
+            "tr" to "tur", "tur" to "tr",
+            "de" to "deu", "deu" to "de", "ger" to "de",
+            "fr" to "fra", "fra" to "fr", "fre" to "fr"
+        )
+        return map[p] == a || map[a] == p
+    }
+
+    private fun rewriteTsAudioPidInPlace(bytes: ByteArray): List<String> {
+        val len = bytes.size
+        var off = 0
+        while (off + 376 < len && off < 1024 &&
+            !((bytes[off].toInt() and 0xFF) == 0x47 &&
+              (bytes[off + 188].toInt() and 0xFF) == 0x47 &&
+              (bytes[off + 376].toInt() and 0xFF) == 0x47)
+        ) {
+            off++
+        }
+        if (off + 188 > len || (bytes[off].toInt() and 0xFF) != 0x47) return emptyList()
+
+        var pmtPid = -1
+        var detectedLangs: List<String> = emptyList()
+        var i = off
+        while (i + 188 <= len) {
+            if ((bytes[i].toInt() and 0xFF) != 0x47) { i += 188; continue }
+            val b1 = bytes[i + 1].toInt() and 0xFF
+            if ((b1 and 0x40) == 0) { i += 188; continue }
+            val pid = ((b1 and 0x1F) shl 8) or (bytes[i + 2].toInt() and 0xFF)
+            val afc = (bytes[i + 3].toInt() ushr 4) and 0x03
+            var idx = i + 4
+            if (afc == 2) { i += 188; continue }
+            if (afc == 3) idx += 1 + (bytes[idx].toInt() and 0xFF)
+            if (idx >= i + 188) { i += 188; continue }
+
+            if (pid == 0 && pmtPid < 0) {
+                val sec0 = idx + 1 + (bytes[idx].toInt() and 0xFF)
+                if (sec0 + 12 >= i + 188 || (bytes[sec0].toInt() and 0xFF) != 0x00) { i += 188; continue }
+                val slen0 = ((bytes[sec0 + 1].toInt() and 0x0F) shl 8) or (bytes[sec0 + 2].toInt() and 0xFF)
+                var pos0 = sec0 + 8
+                val end0 = minOf(sec0 + 3 + slen0 - 4, i + 188)
+                while (pos0 + 4 <= end0) {
+                    val prog = ((bytes[pos0].toInt() and 0xFF) shl 8) or (bytes[pos0 + 1].toInt() and 0xFF)
+                    val pp = ((bytes[pos0 + 2].toInt() and 0x1F) shl 8) or (bytes[pos0 + 3].toInt() and 0xFF)
+                    if (prog != 0) { pmtPid = pp; break }
+                    pos0 += 4
+                }
+            } else if (pmtPid >= 0 && pid == pmtPid) {
+                val sec = idx + 1 + (bytes[idx].toInt() and 0xFF)
+                if (sec + 16 >= i + 188 || (bytes[sec].toInt() and 0xFF) != 0x02) { i += 188; continue }
+                val slen = ((bytes[sec + 1].toInt() and 0x0F) shl 8) or (bytes[sec + 2].toInt() and 0xFF)
+                val secEnd = sec + 3 + slen
+                if (secEnd > i + 188 || slen < 13) { i += 188; continue }
+                val progInfoLen = ((bytes[sec + 10].toInt() and 0x0F) shl 8) or (bytes[sec + 11].toInt() and 0xFF)
+                var pos = sec + 12 + progInfoLen
+                val crcPos = secEnd - 4
+                val audioEntries = ArrayList<Int>()
+                val entryLangs = ArrayList<String>()
+                while (pos + 5 <= crcPos) {
+                    val st = bytes[pos].toInt() and 0xFF
+                    val esLen = ((bytes[pos + 3].toInt() and 0x0F) shl 8) or (bytes[pos + 4].toInt() and 0xFF)
+                    if (isTsAudioStreamType(st)) {
+                        audioEntries.add(pos)
+                        var lg = ""
+                        var dp = pos + 5
+                        val dEnd = minOf(dp + esLen, crcPos)
+                        while (dp + 2 <= dEnd) {
+                            val dTag = bytes[dp].toInt() and 0xFF
+                            val dLen = bytes[dp + 1].toInt() and 0xFF
+                            if (dTag == 0x0A && dLen >= 3 && dp + 5 <= dEnd) {
+                                lg = String(bytes, dp + 2, 3, Charsets.US_ASCII)
+                                break
+                            }
+                            dp += 2 + dLen
+                        }
+                        entryLangs.add(lg)
+                    }
+                    pos += 5 + esLen
+                }
+                if (audioEntries.size > detectedLangs.size) detectedLangs = entryLangs
+                if (audioEntries.size > 1) {
+                    var targetIdx = tsActiveAudioIdx
+                    if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
+                        for (k in entryLangs.indices) {
+                            if (matchLangPref(entryLangs[k], preferredAudioLang)) {
+                                targetIdx = k
+                                tsActiveAudioIdx = k
+                                break
+                            }
+                        }
+                    }
+                    if (targetIdx !in audioEntries.indices) targetIdx = 0
+                    for (k in audioEntries.indices) {
+                        if (k != targetIdx) bytes[audioEntries[k]] = 0x00.toByte()
+                    }
+                    val newCrc = mpegTsCrc32(bytes, sec, crcPos - sec)
+                    bytes[crcPos] = ((newCrc ushr 24) and 0xFF).toByte()
+                    bytes[crcPos + 1] = ((newCrc ushr 16) and 0xFF).toByte()
+                    bytes[crcPos + 2] = ((newCrc ushr 8) and 0xFF).toByte()
+                    bytes[crcPos + 3] = (newCrc and 0xFF).toByte()
+                }
+            }
+            i += 188
+        }
+        return detectedLangs
+    }
+
+    private fun createTsAudioPidInterceptor(): Interceptor {
+        return Interceptor { chain ->
+            val req = chain.request()
+            val resp = chain.proceed(req)
+            val body = resp.body ?: return@Interceptor resp
+            if (!resp.isSuccessful) return@Interceptor resp
+
+            val urlPath = req.url.encodedPath.lowercase()
+            val mediaType = body.contentType()
+            val mimeStr = (mediaType?.toString() ?: "").lowercase()
+            // Skip HLS playlists, keys, and text/json responses; allow all HLS media segments (including chunked Transfer-Encoding where contentLength == -1)
+            if (urlPath.contains(".m3u8") || urlPath.contains(".key") ||
+                mimeStr.contains("mpegurl") || mimeStr.startsWith("text/") ||
+                mimeStr.contains("json") || mimeStr.contains("xml")
+            ) {
+                return@Interceptor resp
+            }
+
+            val contentLen = body.contentLength()
+            if (contentLen in 0L..375L || contentLen > 16_000_000L) {
+                return@Interceptor resp
+            }
+
+            val bytes = body.bytes()
+            if (bytes.size < 376) {
+                return@Interceptor resp.newBuilder().body(bytes.toResponseBody(mediaType)).build()
+            }
+
+            val langs = try { rewriteTsAudioPidInPlace(bytes) } catch (_: Exception) { emptyList() }
+            val wasInspected = tsSegmentInspected
+            if (langs.isNotEmpty()) {
+                tsSegmentInspected = true
+            }
+
+            if (langs.size > 1) {
+                val changed = (tsMuxedLangs != langs)
+                tsMuxedLangs = langs
+                if (changed) {
+                    mainHandler.post {
+                        exoPlayer?.let { refreshCachedAudioTracks(it) }
+                        evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                    }
+                }
+            } else if (!wasInspected && langs.size == 1 && !tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
+                // Standard non-muxed HLS (separate #EXT-X-MEDIA audio renditions): apply preferred language via DefaultTrackSelector
+                val pref = preferredAudioLang
+                mainHandler.post {
+                    val p = exoPlayer ?: return@post
+                    if (tsMuxedLangs.size <= 1 && !tsManualAudioSelected && pref.isNotEmpty()) {
+                        var audioCount = 0
+                        for (g in p.currentTracks.groups) {
+                            if (g.type == C.TRACK_TYPE_AUDIO) audioCount += g.length
+                        }
+                        if (audioCount > 1) {
+                            p.trackSelectionParameters = p.trackSelectionParameters
+                                .buildUpon()
+                                .setPreferredAudioLanguage(pref)
+                                .build()
+                        }
+                    }
+                }
+            }
+            resp.newBuilder().body(bytes.toResponseBody(mediaType)).build()
+        }
     }
 
     private fun refreshCachedAudioTracks(player: ExoPlayer) {
         try {
-            // If playing a direct Flussonic tracks-v1aX reload, preserve the full master audio track list
-            val snap = flussonicTracksSnapshot
-            if (isFlussonicTrackReload && snap != null && snap.length() > 1) {
+            val muxLangs = tsMuxedLangs
+            if (muxLangs.size > 1) {
                 val out = JSONArray()
-                for (k in 0 until snap.length()) {
-                    val orig = snap.getJSONObject(k)
-                    val copy = JSONObject(orig.toString())
-                    copy.put("active", k == flussonicActiveIdx)
-                    out.put(copy)
+                for (i in muxLangs.indices) {
+                    val o = JSONObject()
+                    o.put("lang", muxLangs[i])
+                    o.put("label", "")
+                    o.put("codec", "AAC")
+                    o.put("channels", "2.0")
+                    o.put("bitrateKbps", 0)
+                    o.put("active", i == tsActiveAudioIdx)
+                    out.put(o)
                 }
                 cachedAudioTracksJson = out.toString()
                 return
             }
-
             val arr = JSONArray()
             val groups = player.currentTracks.groups
             for (g in groups) {
@@ -517,38 +698,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             cachedAudioTracksJson = arr.toString()
-
-            // Detect Flussonic mixed-muxed master manifest (tracks-v1a1/mono.m3u8 + #EXT-X-MEDIA tracks-a2/a3)
-            val hlsManifest = player.currentManifest as? HlsManifest
-            val mvp = hlsManifest?.multivariantPlaylist
-            if (mvp != null && mvp.variants.isNotEmpty() && mvp.audios.size > 1) {
-                val vUrl = mvp.variants[0].url.toString()
-                if (Regex("tracks-v\\d+a\\d+", RegexOption.IGNORE_CASE).containsMatchIn(vUrl)) {
-                    flussonicBaseVariantUrl = vUrl
-                    val ids = ArrayList<String>()
-                    val snapArr = JSONArray()
-                    for (ai in mvp.audios.indices) {
-                        val aud = mvp.audios[ai]
-                        val aUrl = aud.url?.toString() ?: ""
-                        val aLabel = aud.format.label ?: aud.name ?: ""
-                        val aLang = aud.format.language ?: ""
-                        ids.add(extractFlussonicAudioId(aUrl, aLabel, ai))
-                        val o = JSONObject()
-                        o.put("lang", aLang)
-                        o.put("label", aLabel)
-                        o.put("codec", formatAudioCodecName(aud.format.sampleMimeType, aud.format.codecs).ifEmpty { "AAC" })
-                        o.put("channels", formatChannelLayout(aud.format.channelCount))
-                        o.put("bitrateKbps", if (aud.format.bitrate > 0) (aud.format.bitrate / 1000) else 0)
-                        o.put("active", ai == flussonicActiveIdx)
-                        snapArr.put(o)
-                    }
-                    flussonicAudioIds = ids
-                    flussonicTracksSnapshot = snapArr
-                    if (arr.length() <= 1 && snapArr.length() > 1) {
-                        cachedAudioTracksJson = snapArr.toString()
-                    }
-                }
-            }
         } catch (_: Exception) {}
     }
 
@@ -594,11 +743,14 @@ class MainActivity : AppCompatActivity() {
             defaultMediaSourceFactory!!.createMediaSource(mediaItem)
         }
 
+        currentPlayIsHls = isHls
         val cleanParams = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-        if (preferredAudioLang.isNotEmpty()) {
-            cleanParams.setPreferredAudioLanguages(*expandAudioLangCodes(preferredAudioLang))
+        if (!isHls && preferredAudioLang.isNotEmpty()) {
+            cleanParams.setPreferredAudioLanguage(preferredAudioLang)
+        } else {
+            cleanParams.setPreferredAudioLanguage(null)
         }
         player.trackSelectionParameters = cleanParams.build()
         player.setMediaSource(mediaSource)
@@ -621,7 +773,7 @@ class MainActivity : AppCompatActivity() {
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.5"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.4.9"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -778,11 +930,10 @@ class MainActivity : AppCompatActivity() {
                 currentPlaySeq++
                 isPlayingActive = true
                 currentPlayUrl = url
-                flussonicBaseVariantUrl = ""
-                flussonicAudioIds = emptyList()
-                flussonicTracksSnapshot = null
-                flussonicActiveIdx = 0
-                isFlussonicTrackReload = false
+                tsMuxedLangs = emptyList()
+                tsActiveAudioIdx = 0
+                tsManualAudioSelected = false
+                tsSegmentInspected = false
                 val wantSw = when (videoDecoderMode) {
                     "sw" -> true
                     "hw" -> false
@@ -861,8 +1012,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setPreferredAudioLanguage(langCode: String) {
             runOnUiThread {
-                // Save for subsequent channel loads; do not overwrite active TrackSelectionOverride mid-playback
-                preferredAudioLang = langCode.trim().lowercase()
+                val clean = langCode.trim().lowercase().ifEmpty { "rus" }
+                preferredAudioLang = clean
+                val player = exoPlayer ?: return@runOnUiThread
+                if (!currentPlayIsHls || (tsSegmentInspected && tsMuxedLangs.size <= 1)) {
+                    val b = player.trackSelectionParameters.buildUpon()
+                    b.setPreferredAudioLanguage(clean)
+                    player.trackSelectionParameters = b.build()
+                }
             }
         }
 
@@ -870,18 +1027,15 @@ class MainActivity : AppCompatActivity() {
         fun setAudioTrack(index: Int) {
             runOnUiThread {
                 val player = exoPlayer ?: return@runOnUiThread
-                // Flussonic mixed-muxed fast switch: tracks-v1a1/mono.m3u8 -> tracks-v1a2/mono.m3u8 (guaranteed real audio!)
-                if (flussonicBaseVariantUrl.isNotEmpty() && index >= 0 && index < flussonicAudioIds.size) {
-                    val targetAid = flussonicAudioIds[index]
-                    val targetUrl = flussonicBaseVariantUrl.replace(
-                        Regex("tracks-v(\\d+)a\\d+", RegexOption.IGNORE_CASE)
-                    ) { mr -> "tracks-v${mr.groupValues[1]}$targetAid" }
-                    flussonicActiveIdx = index
-                    isFlussonicTrackReload = true
-                    currentPlayUrl = targetUrl
+                val muxLangs = tsMuxedLangs
+                if (muxLangs.size > 1 && index in muxLangs.indices) {
+                    tsActiveAudioIdx = index
+                    tsManualAudioSelected = true
                     refreshCachedAudioTracks(player)
                     evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
-                    playInternal(targetUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+                    if (currentPlayUrl.isNotEmpty()) {
+                        playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+                    }
                     return@runOnUiThread
                 }
                 val groups = player.currentTracks.groups
@@ -893,18 +1047,11 @@ class MainActivity : AppCompatActivity() {
                             val override = TrackSelectionOverride(g.mediaTrackGroup, listOf(i))
                             player.trackSelectionParameters = player.trackSelectionParameters
                                 .buildUpon()
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                                .setOverrideForType(override)
+                                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                                .addOverride(override)
                                 .build()
-                            // Flush pre-buffered audio (15-60s) so the newly selected track starts immediately
-                            try {
-                                if (player.isCurrentMediaItemLive) {
-                                    player.seekToDefaultPosition()
-                                } else {
-                                    val pos = player.currentPosition
-                                    if (pos >= 0L) player.seekTo(pos)
-                                }
-                            } catch (_: Exception) {}
+                            refreshCachedAudioTracks(player)
+                            evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                             return@runOnUiThread
                         }
                         cur++
