@@ -23,6 +23,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -141,6 +142,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
+        private const val ALLOWED_PORTAL_HOST = "msx.ottgeo.net"
         private const val PREFS_NAME = "ottgeo_prefs"
         private const val KEY_SW_VIDEO = "sw_video_keys_v3"
         private const val KEY_DEC_MODE = "video_dec_mode"
@@ -787,11 +789,22 @@ class MainActivity : AppCompatActivity() {
         ws.databaseEnabled = true
         ws.mediaPlaybackRequiresUserGesture = false
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        ws.allowFileAccess = false
+        ws.allowContentAccess = false
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.5.0"
+        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.5.1"
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                return !isAllowedPortalUrl(request?.url?.toString())
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return !isAllowedPortalUrl(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 webView.setBackgroundColor(Color.TRANSPARENT)
@@ -801,6 +814,17 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(AndroidBridge(), "OTTAndroid")
         webView.loadUrl(PORTAL_URL)
         webView.requestFocus()
+    }
+
+    private fun isAllowedPortalUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val uri = Uri.parse(url)
+            uri.scheme.equals("https", ignoreCase = true) &&
+                uri.host.equals(ALLOWED_PORTAL_HOST, ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun evalJs(js: String) {
@@ -972,9 +996,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getAppVersion(): String {
             return try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.0"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.1"
             } catch (_: Exception) {
-                "2.5.0"
+                "2.5.1"
             }
         }
 
@@ -1132,10 +1156,14 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun play(url: String) {
+            val trimmed = url.trim()
+            val uri = try { Uri.parse(trimmed) } catch (_: Exception) { null }
+            val scheme = uri?.scheme?.lowercase()
+            if ((scheme != "http" && scheme != "https") || uri?.host.isNullOrBlank()) return
             runOnUiThread {
                 currentPlaySeq++
                 isPlayingActive = true
-                currentPlayUrl = url
+                currentPlayUrl = trimmed
                 tsMuxedLangs = emptyList()
                 tsActiveAudioIdx = 0
                 tsManualAudioSelected = false
@@ -1143,9 +1171,9 @@ class MainActivity : AppCompatActivity() {
                 val wantSw = when (videoDecoderMode) {
                     "sw" -> true
                     "hw" -> false
-                    else -> swVideoChannelKeys.contains(channelKeyFromUrl(url))
+                    else -> swVideoChannelKeys.contains(channelKeyFromUrl(trimmed))
                 }
-                playInternal(url, preferSoftwareVideo = wantSw)
+                playInternal(trimmed, preferSoftwareVideo = wantSw)
             }
         }
 

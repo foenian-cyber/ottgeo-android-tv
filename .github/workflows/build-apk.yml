@@ -1,4 +1,4 @@
-﻿name: Build OTT Georgia Android TV APK
+name: Build OTT Georgia Android TV APK
 
 on:
   push:
