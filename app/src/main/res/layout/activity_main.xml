@@ -28,4 +28,121 @@
         android:background="@android:color/transparent"
         android:focusable="true"
         android:focusableInTouchMode="true" />
+
+    <!-- Native Branded Splash Overlay: eliminates black screen while portal boots -->
+    <LinearLayout
+        android:id="@+id/splash_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#050912"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="24dp"
+        android:visibility="visible">
+
+        <ImageView
+            android:layout_width="220dp"
+            android:layout_height="124dp"
+            android:contentDescription="OTT Georgia"
+            android:scaleType="fitCenter"
+            android:src="@drawable/tv_banner" />
+
+        <ProgressBar
+            android:id="@+id/splash_progress"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginTop="20dp"
+            android:indeterminate="true"
+            android:indeterminateTint="#38BDF8" />
+
+        <TextView
+            android:id="@+id/splash_status_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="იტვირთება..."
+            android:textColor="#94A3B8"
+            android:textSize="15sp" />
+    </LinearLayout>
+
+    <!-- Native Network / DNS / SSL Error Overlay (TV D-Pad focusable) -->
+    <LinearLayout
+        android:id="@+id/error_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#050912"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="32dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="180dp"
+            android:layout_height="101dp"
+            android:contentDescription="OTT Georgia"
+            android:scaleType="fitCenter"
+            android:src="@drawable/tv_banner" />
+
+        <TextView
+            android:id="@+id/error_title_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:gravity="center"
+            android:text="სერვერთან კავშირი ვერ დამყარდა"
+            android:textColor="#F8FAFC"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/error_detail_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="center"
+            android:maxWidth="540dp"
+            android:text="შეამოწმეთ ინტერნეტი ან DNS პარამეტრები (1.1.1.1 / 8.8.8.8)"
+            android:textColor="#94A3B8"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btn_retry"
+                android:layout_width="wrap_content"
+                android:layout_height="46dp"
+                android:background="@drawable/btn_tv_primary"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:minWidth="170dp"
+                android:paddingLeft="24dp"
+                android:paddingRight="24dp"
+                android:text="ხელახლა ცდა"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btn_exit"
+                android:layout_width="wrap_content"
+                android:layout_height="46dp"
+                android:layout_marginStart="16dp"
+                android:background="@drawable/btn_tv_secondary"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:minWidth="130dp"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
+                android:text="გამოსვლა"
+                android:textAllCaps="false"
+                android:textColor="#CBD5E1"
+                android:textSize="15sp" />
+        </LinearLayout>
+    </LinearLayout>
 </FrameLayout>

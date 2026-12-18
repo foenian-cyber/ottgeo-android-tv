@@ -8,8 +8,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,12 +24,19 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
@@ -80,6 +89,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var videoAspectFrame: AspectRatioFrameLayout
     private lateinit var exoSurfaceView: SurfaceView
     private lateinit var webView: WebView
+    private lateinit var splashOverlay: LinearLayout
+    private lateinit var splashStatusText: TextView
+    private lateinit var errorOverlay: LinearLayout
+    private lateinit var errorTitleText: TextView
+    private lateinit var errorDetailText: TextView
+    private lateinit var btnRetry: Button
+    private lateinit var btnExit: Button
+
+    private var portalLoadFinished = false
+    private var portalHasError = false
+    private var pausedAtMs: Long = 0L
+    private var isWebViewRecreating = false
 
     private var exoPlayer: ExoPlayer? = null
     private var okHttpClient: OkHttpClient? = null
@@ -123,6 +144,14 @@ class MainActivity : AppCompatActivity() {
     private val hwFreezeCheckRunnable = Runnable {
         checkHardwareDecoderHang()
     }
+    private val bootTimeoutRunnable = Runnable {
+        if (!portalLoadFinished && !portalHasError) {
+            showPortalError(
+                "სერვერი არ პასუხობს (დრო ამოიწურა)",
+                "შეამოწმეთ ინტერნეტი ან DNS პარამეტრები (1.1.1.1 / 8.8.8.8)"
+            )
+        }
+    }
     private val telemetryTicker = object : Runnable {
         override fun run() {
             val p = exoPlayer
@@ -150,6 +179,9 @@ class MainActivity : AppCompatActivity() {
         private const val APK_UPDATE_URL = "https://ottgeo.net/ottgeo.apk"
         private const val KEY_UPD_BASE_VER = "apk_upd_base_ver"
         private const val KEY_UPD_BASE_SIG = "apk_upd_base_sig"
+        private const val BOOT_TIMEOUT_MS = 15_000L
+        private const val STANDBY_RECONNECT_MS = 10_000L
+        private const val MAX_APK_BYTES = 150_000_000L
     }
 
     private fun loadSwVideoKeys() {
@@ -192,6 +224,16 @@ class MainActivity : AppCompatActivity() {
         videoAspectFrame = findViewById(R.id.video_aspect_frame)
         exoSurfaceView = findViewById(R.id.exo_surface_view)
         webView = findViewById(R.id.web_view)
+        splashOverlay = findViewById(R.id.splash_overlay)
+        splashStatusText = findViewById(R.id.splash_status_text)
+        errorOverlay = findViewById(R.id.error_overlay)
+        errorTitleText = findViewById(R.id.error_title_text)
+        errorDetailText = findViewById(R.id.error_detail_text)
+        btnRetry = findViewById(R.id.btn_retry)
+        btnExit = findViewById(R.id.btn_exit)
+
+        btnRetry.setOnClickListener { loadPortal() }
+        btnExit.setOnClickListener { finishAffinity() }
 
         val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
         okHttpClient = OkHttpClient.Builder()
@@ -214,6 +256,10 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (errorOverlay.visibility == View.VISIBLE || splashOverlay.visibility == View.VISIBLE) {
+                    finishAffinity()
+                    return
+                }
                 webView.evaluateJavascript("if(window.handleBackAction){handleBackAction();}", null)
             }
         })
@@ -624,10 +670,16 @@ class MainActivity : AppCompatActivity() {
             val urlPath = req.url.encodedPath.lowercase()
             val mediaType = body.contentType()
             val mimeStr = (mediaType?.toString() ?: "").lowercase()
-            // Skip HLS playlists, keys, and text/json responses; allow all HLS media segments (including chunked Transfer-Encoding where contentLength == -1)
+            // Skip HLS playlists, keys, fMP4/MP4 VOD segments, subtitles, and images so only MPEG-TS segments enter the PMT rewriter
             if (urlPath.contains(".m3u8") || urlPath.contains(".key") ||
+                urlPath.endsWith(".m4s") || urlPath.endsWith(".mp4") ||
+                urlPath.endsWith(".m4a") || urlPath.endsWith(".m4v") ||
+                urlPath.endsWith(".vtt") || urlPath.endsWith(".srt") ||
+                urlPath.endsWith(".jpg") || urlPath.endsWith(".jpeg") ||
+                urlPath.endsWith(".png") || urlPath.endsWith(".webp") ||
                 mimeStr.contains("mpegurl") || mimeStr.startsWith("text/") ||
-                mimeStr.contains("json") || mimeStr.contains("xml")
+                mimeStr.contains("json") || mimeStr.contains("xml") ||
+                mimeStr.contains("mp4") || mimeStr.startsWith("image/")
             ) {
                 return@Interceptor resp
             }
@@ -779,6 +831,119 @@ class MainActivity : AppCompatActivity() {
         mainHandler.postDelayed(telemetryTicker, 1000L)
     }
 
+    private fun resolveAppVersion(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.0"
+        } catch (_: Exception) {
+            "2.6.0"
+        }
+    }
+
+    private fun loadPortal() {
+        mainHandler.removeCallbacks(bootTimeoutRunnable)
+        portalLoadFinished = false
+        portalHasError = false
+        errorOverlay.visibility = View.GONE
+        splashStatusText.text = "იტვირთება..."
+        splashOverlay.visibility = View.VISIBLE
+        mainHandler.postDelayed(bootTimeoutRunnable, BOOT_TIMEOUT_MS)
+        try {
+            webView.stopLoading()
+            webView.loadUrl(PORTAL_URL)
+        } catch (_: Exception) {
+            showPortalError(
+                "პორტალის გახსნა ვერ მოხერხდა",
+                "სცადეთ ხელახლა ან გადატვირთეთ აპლიკაცია"
+            )
+        }
+    }
+
+    private fun showPortalError(title: String, detail: String) {
+        runOnUiThread {
+            mainHandler.removeCallbacks(bootTimeoutRunnable)
+            portalHasError = true
+            splashOverlay.visibility = View.GONE
+            errorTitleText.text = title
+            errorDetailText.text = detail
+            errorOverlay.visibility = View.VISIBLE
+            btnRetry.post { btnRetry.requestFocus() }
+        }
+    }
+
+    private fun hidePortalOverlays() {
+        runOnUiThread {
+            mainHandler.removeCallbacks(bootTimeoutRunnable)
+            if (portalHasError) return@runOnUiThread
+            portalLoadFinished = true
+            errorOverlay.visibility = View.GONE
+            splashOverlay.visibility = View.GONE
+            webView.setBackgroundColor(Color.TRANSPARENT)
+            webView.requestFocus()
+        }
+    }
+
+    private fun mapWebErrorDetail(errorCode: Int): Pair<String, String> {
+        return when (errorCode) {
+            WebViewClient.ERROR_HOST_LOOKUP -> Pair(
+                "სერვერი ვერ მოიძებნა (DNS შეცდომა)",
+                "შეამოწმეთ ინტერნეტი ან შეცვალეთ DNS (1.1.1.1 / 8.8.8.8)"
+            )
+            WebViewClient.ERROR_TIMEOUT, WebViewClient.ERROR_CONNECT -> Pair(
+                "სერვერთან კავშირი ვერ დამყარდა",
+                "შეამოწმეთ ინტერნეტი ან DNS პარამეტრები (1.1.1.1 / 8.8.8.8)"
+            )
+            WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> Pair(
+                "უსაფრთხო კავშირის შეცდომა (SSL)",
+                "შეამოწმეთ ტელევიზორის თარიღი/დრო ან DNS (1.1.1.1 / 8.8.8.8)"
+            )
+            else -> Pair(
+                "სერვერთან კავშირი ვერ დამყარდა",
+                "შეამოწმეთ ინტერნეტი ან DNS (1.1.1.1 / 8.8.8.8) — კოდი: $errorCode"
+            )
+        }
+    }
+
+    private fun recreateWebViewAfterCrash() {
+        if (isWebViewRecreating || isFinishing || isDestroyed) return
+        isWebViewRecreating = true
+        runOnUiThread {
+            try {
+                val idx = rootContainer.indexOfChild(webView)
+                try {
+                    webView.stopLoading()
+                    webView.removeJavascriptInterface("OTTAndroid")
+                    rootContainer.removeView(webView)
+                    webView.destroy()
+                } catch (_: Exception) {}
+
+                val fresh = WebView(this)
+                fresh.id = R.id.web_view
+                fresh.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                fresh.setBackgroundColor(Color.TRANSPARENT)
+                fresh.isFocusable = true
+                fresh.isFocusableInTouchMode = true
+
+                if (idx >= 0) {
+                    rootContainer.addView(fresh, idx)
+                } else {
+                    rootContainer.addView(fresh, 1)
+                }
+                webView = fresh
+                initWebView()
+            } catch (_: Exception) {
+                showPortalError(
+                    "ბრაუზერის პროცესი გადაიტვირთა",
+                    "დააჭირეთ „ხელახლა ცდა“-ს პორტალის აღსადგენად"
+                )
+            } finally {
+                isWebViewRecreating = false
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun initWebView() {
         webView.setBackgroundColor(Color.TRANSPARENT)
@@ -788,11 +953,14 @@ class MainActivity : AppCompatActivity() {
         ws.domStorageEnabled = true
         ws.databaseEnabled = true
         ws.mediaPlaybackRequiresUserGesture = false
-        ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         ws.allowFileAccess = false
         ws.allowContentAccess = false
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/2.5.1"
+        val appVer = resolveAppVersion()
+        if (!ws.userAgentString.contains("OTTGeoAndroid/")) {
+            ws.userAgentString = ws.userAgentString + " OTTGeoAndroid/$appVer"
+        }
 
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
@@ -805,15 +973,72 @@ class MainActivity : AppCompatActivity() {
                 return !isAllowedPortalUrl(url)
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (isAllowedPortalUrl(url)) {
+                    portalHasError = false
+                    mainHandler.removeCallbacks(bootTimeoutRunnable)
+                    mainHandler.postDelayed(bootTimeoutRunnable, BOOT_TIMEOUT_MS)
+                }
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
+                    val code = error?.errorCode ?: -1
+                    val (title, detail) = mapWebErrorDetail(code)
+                    showPortalError(title, detail)
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M && isAllowedPortalUrl(failingUrl)) {
+                    val (title, detail) = mapWebErrorDetail(errorCode)
+                    showPortalError(title, detail)
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
+                    val status = errorResponse?.statusCode ?: 0
+                    if (status >= 500) {
+                        showPortalError(
+                            "სერვერი დროებით მიუწვდომელია (HTTP $status)",
+                            "სცადეთ რამდენიმე წამში ხელახლა"
+                        )
+                    }
+                }
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                // Always fail closed on SSL errors — never call handler.proceed()
+                handler?.cancel()
+                if (isAllowedPortalUrl(error?.url)) {
+                    showPortalError(
+                        "უსაფრთხო კავშირის შეცდომა (SSL)",
+                        "შეამოწმეთ ტელევიზორის თარიღი/დრო ან DNS (1.1.1.1 / 8.8.8.8)"
+                    )
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                webView.setBackgroundColor(Color.TRANSPARENT)
-                webView.requestFocus()
+                if (!portalHasError && isAllowedPortalUrl(url)) {
+                    mainHandler.postDelayed({ hidePortalOverlays() }, 120L)
+                }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                recreateWebViewAfterCrash()
+                return true
             }
         }
         webView.addJavascriptInterface(AndroidBridge(), "OTTAndroid")
-        webView.loadUrl(PORTAL_URL)
-        webView.requestFocus()
+        loadPortal()
     }
 
     private fun isAllowedPortalUrl(url: String?): Boolean {
@@ -865,6 +1090,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN) {
+            if (errorOverlay.visibility == View.VISIBLE || splashOverlay.visibility == View.VISIBLE) {
+                finishAffinity()
+                return true
+            }
             evalJs("if(window.handleBackAction){handleBackAction();}")
             return true
         }
@@ -873,6 +1102,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        pausedAtMs = System.currentTimeMillis()
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         if (!inPip) {
             try { exoPlayer?.pause() } catch (_: Exception) {}
@@ -881,7 +1111,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val sleptMs = if (pausedAtMs > 0L) (System.currentTimeMillis() - pausedAtMs).coerceAtLeast(0L) else 0L
+        pausedAtMs = 0L
         hideSystemBars()
+
         val pendingApk = pendingInstallApk
         if (pendingApk != null && pendingApk.exists()) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
@@ -889,9 +1122,20 @@ class MainActivity : AppCompatActivity() {
                 launchApkInstaller(pendingApk)
             }
         }
+
         if (isPlayingActive) {
-            setNativeVideoLayerActive(true)
-            try { exoPlayer?.play() } catch (_: Exception) {}
+            try { exoPlayer?.setVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
+            if (sleptMs >= STANDBY_RECONNECT_MS && currentPlayUrl.isNotEmpty()) {
+                // Re-prepare stream after TV Standby so stale HLS sockets or destroyed SurfaceView never leave a black screen
+                playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+            } else {
+                setNativeVideoLayerActive(true)
+                try { exoPlayer?.play() } catch (_: Exception) {}
+            }
+        }
+
+        if (portalLoadFinished && sleptMs >= STANDBY_RECONNECT_MS) {
+            evalJs("if(window.onAndroidAppResume)onAndroidAppResume($sleptMs);")
         }
     }
 
@@ -944,6 +1188,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(bootTimeoutRunnable)
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
         mainHandler.removeCallbacks(telemetryTicker)
         try {
@@ -995,11 +1240,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAppVersion(): String {
-            return try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.1"
-            } catch (_: Exception) {
-                "2.5.1"
-            }
+            return resolveAppVersion()
+        }
+
+        @JavascriptInterface
+        fun notifyPortalReady() {
+            hidePortalOverlays()
         }
 
         @JavascriptInterface
@@ -1074,6 +1320,11 @@ class MainActivity : AppCompatActivity() {
                             return@Thread
                         }
                         val total = body.contentLength()
+                        if (total > MAX_APK_BYTES) {
+                            val err = JSONObject.quote("ფაილის ზომა აღემატება დასაშვებ ლიმიტს")
+                            evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
+                            return@Thread
+                        }
                         val updDir = File(cacheDir, "updates")
                         if (!updDir.exists()) updDir.mkdirs()
                         val apkFile = File(updDir, "ottgeo-update.apk")
@@ -1086,8 +1337,11 @@ class MainActivity : AppCompatActivity() {
                                 var lastPct = -1
                                 var n: Int
                                 while (input.read(buf).also { n = it } != -1) {
-                                    output.write(buf, 0, n)
                                     readTotal += n
+                                    if (readTotal > MAX_APK_BYTES) {
+                                        throw IllegalStateException("APK exceeds size limit")
+                                    }
+                                    output.write(buf, 0, n)
                                     if (total > 0L) {
                                         val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 99)
                                         if (pct >= lastPct + 3 || pct == 99) {
@@ -1159,7 +1413,11 @@ class MainActivity : AppCompatActivity() {
             val trimmed = url.trim()
             val uri = try { Uri.parse(trimmed) } catch (_: Exception) { null }
             val scheme = uri?.scheme?.lowercase()
-            if ((scheme != "http" && scheme != "https") || uri?.host.isNullOrBlank()) return
+            val host = uri?.host?.lowercase()?.trim() ?: ""
+            if ((scheme != "http" && scheme != "https") || host.isBlank()) return
+            if (host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" ||
+                host == "169.254.169.254" || host == "::1" || host == "[::1]"
+            ) return
             runOnUiThread {
                 currentPlaySeq++
                 isPlayingActive = true
