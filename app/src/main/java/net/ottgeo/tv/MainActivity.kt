@@ -953,7 +953,7 @@ class MainActivity : AppCompatActivity() {
         ws.domStorageEnabled = true
         ws.databaseEnabled = true
         ws.mediaPlaybackRequiresUserGesture = false
-        ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW // Required for HLS.js XHR to http:// IPTV streams
         ws.allowFileAccess = false
         ws.allowContentAccess = false
         ws.cacheMode = WebSettings.LOAD_DEFAULT
