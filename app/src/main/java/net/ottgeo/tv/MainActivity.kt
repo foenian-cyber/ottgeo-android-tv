@@ -784,7 +784,18 @@ class MainActivity : AppCompatActivity() {
         playInternal(url, preferSoftwareVideo = true)
     }
 
-    private fun playInternal(url: String, preferSoftwareVideo: Boolean) {
+    private fun isSafePublicHttpUrl(raw: String): Boolean {
+        val uri = try { Uri.parse(raw) } catch (_: Exception) { null } ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase()?.trim() ?: ""
+        if ((scheme != "http" && scheme != "https") || host.isBlank()) return false
+        if (host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" ||
+            host == "169.254.169.254" || host == "::1" || host == "[::1]"
+        ) return false
+        return true
+    }
+
+    private fun playInternal(url: String, preferSoftwareVideo: Boolean, referer: String? = null) {
         if (exoPlayer == null || playerUsesSoftwareVideo != preferSoftwareVideo) {
             buildExoPlayer(preferSoftwareVideo)
         }
@@ -806,7 +817,31 @@ class MainActivity : AppCompatActivity() {
         }
         val mediaItem = itemBuilder.build()
 
-        val mediaSource = if (isHls) {
+        val cleanRef = referer?.trim()?.takeIf { it.isNotEmpty() && isSafePublicHttpUrl(it) }
+        val mediaSource = if (cleanRef != null) {
+            val refUri = Uri.parse(cleanRef)
+            val refOrigin = "${refUri.scheme}://${refUri.authority}"
+            val reqProps = mapOf("Referer" to cleanRef, "Origin" to refOrigin)
+            val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
+            val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
+            if (isHls) {
+                val hlsHttp = OkHttpDataSource.Factory(hlsOkHttpClient!!)
+                    .setUserAgent(USER_AGENT)
+                    .setDefaultRequestProperties(reqProps)
+                HlsMediaSource.Factory(hlsHttp)
+                    .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, false))
+                    .setAllowChunklessPreparation(true)
+                    .setLoadErrorHandlingPolicy(errorPolicy)
+                    .createMediaSource(mediaItem)
+            } else {
+                val rawHttp = OkHttpDataSource.Factory(okHttpClient!!)
+                    .setUserAgent(USER_AGENT)
+                    .setDefaultRequestProperties(reqProps)
+                DefaultMediaSourceFactory(rawHttp, DefaultExtractorsFactory().setTsExtractorFlags(tsFlags))
+                    .setLoadErrorHandlingPolicy(errorPolicy)
+                    .createMediaSource(mediaItem)
+            }
+        } else if (isHls) {
             hlsMediaSourceFactory!!.createMediaSource(mediaItem)
         } else {
             defaultMediaSourceFactory!!.createMediaSource(mediaItem)
@@ -1410,14 +1445,14 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun play(url: String) {
+            playWithHeaders(url, "")
+        }
+
+        @JavascriptInterface
+        fun playWithHeaders(url: String, referer: String) {
             val trimmed = url.trim()
-            val uri = try { Uri.parse(trimmed) } catch (_: Exception) { null }
-            val scheme = uri?.scheme?.lowercase()
-            val host = uri?.host?.lowercase()?.trim() ?: ""
-            if ((scheme != "http" && scheme != "https") || host.isBlank()) return
-            if (host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" ||
-                host == "169.254.169.254" || host == "::1" || host == "[::1]"
-            ) return
+            if (!isSafePublicHttpUrl(trimmed)) return
+            val cleanRef = referer.trim().takeIf { it.isNotEmpty() && isSafePublicHttpUrl(it) }
             runOnUiThread {
                 currentPlaySeq++
                 isPlayingActive = true
@@ -1431,7 +1466,7 @@ class MainActivity : AppCompatActivity() {
                     "hw" -> false
                     else -> swVideoChannelKeys.contains(channelKeyFromUrl(trimmed))
                 }
-                playInternal(trimmed, preferSoftwareVideo = wantSw)
+                playInternal(trimmed, preferSoftwareVideo = wantSw, referer = cleanRef)
             }
         }
 
