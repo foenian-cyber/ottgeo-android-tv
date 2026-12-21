@@ -1145,12 +1145,34 @@ class MainActivity : AppCompatActivity() {
         pausedAtMs = System.currentTimeMillis()
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         if (!inPip) {
-            try { exoPlayer?.pause() } catch (_: Exception) {}
+            try {
+                exoPlayer?.playWhenReady = false
+                exoPlayer?.pause()
+            } catch (_: Exception) {}
+            try { webView.onPause() } catch (_: Exception) {}
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!inPip) {
+            mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+            mainHandler.removeCallbacks(telemetryTicker)
+            try {
+                exoPlayer?.playWhenReady = false
+                exoPlayer?.stop()
+            } catch (_: Exception) {}
+            try { webView.pauseTimers() } catch (_: Exception) {}
         }
     }
 
     override fun onResume() {
         super.onResume()
+        try {
+            webView.resumeTimers()
+            webView.onResume()
+        } catch (_: Exception) {}
         val sleptMs = if (pausedAtMs > 0L) (System.currentTimeMillis() - pausedAtMs).coerceAtLeast(0L) else 0L
         pausedAtMs = 0L
         hideSystemBars()
