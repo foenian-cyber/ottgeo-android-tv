@@ -137,6 +137,8 @@ class MainActivity : AppCompatActivity() {
     private val swVideoChannelKeys = HashSet<String>()
 
     @Volatile private var cachedBufferSec: Double = 0.0
+    @Volatile private var cachedPositionSec: Double = 0.0
+    @Volatile private var cachedDurationSec: Double = 0.0
     @Volatile private var cachedFps: Float = 0f
     @Volatile private var cachedAudioTracksJson: String = "[]"
 
@@ -159,6 +161,9 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val fwdMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)
                     cachedBufferSec = fwdMs / 1000.0
+                    cachedPositionSec = p.currentPosition.coerceAtLeast(0L) / 1000.0
+                    val durMs = p.duration
+                    cachedDurationSec = if (durMs > 0L && durMs != androidx.media3.common.C.TIME_UNSET) durMs / 1000.0 else 0.0
                     val vf = p.videoFormat
                     if (vf != null && vf.frameRate > 0f) {
                         cachedFps = vf.frameRate
@@ -1480,6 +1485,8 @@ class MainActivity : AppCompatActivity() {
                 firstFrameRendered = false
                 currentPlayUrl = ""
                 cachedBufferSec = 0.0
+                cachedPositionSec = 0.0
+                cachedDurationSec = 0.0
                 cachedFps = 0f
                 cachedAudioTracksJson = "[]"
                 try {
@@ -1524,6 +1531,33 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getBufferSec(): Double {
             return cachedBufferSec
+        }
+
+        @JavascriptInterface
+        fun getCurrentPositionSec(): Double {
+            return cachedPositionSec
+        }
+
+        @JavascriptInterface
+        fun getDurationSec(): Double {
+            return cachedDurationSec
+        }
+
+        @JavascriptInterface
+        fun seekTo(sec: Double) {
+            if (!sec.isFinite() || sec < 0.0) return
+            runOnUiThread {
+                val p = exoPlayer ?: return@runOnUiThread
+                try {
+                    var targetMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                    val durMs = p.duration
+                    if (durMs > 1000L && durMs != androidx.media3.common.C.TIME_UNSET) {
+                        targetMs = targetMs.coerceAtMost(durMs - 1000L)
+                    }
+                    p.seekTo(targetMs)
+                    cachedPositionSec = targetMs / 1000.0
+                } catch (_: Exception) {}
+            }
         }
 
         @JavascriptInterface
