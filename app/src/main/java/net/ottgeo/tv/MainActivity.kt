@@ -1096,6 +1096,28 @@ class MainActivity : AppCompatActivity() {
         webView.post { webView.evaluateJavascript(js, null) }
     }
 
+    private fun applyPipRect(leftFrac: Float, topFrac: Float, widthFrac: Float, heightFrac: Float) {
+        if (!leftFrac.isFinite() || !topFrac.isFinite() || !widthFrac.isFinite() || !heightFrac.isFinite()) return
+        val lf = leftFrac.coerceIn(0f, 0.95f)
+        val tf = topFrac.coerceIn(0f, 0.95f)
+        val wf = widthFrac.coerceIn(0.05f, 1f - lf)
+        val hf = heightFrac.coerceIn(0.05f, 1f - tf)
+        isPipMode = true
+        rootContainer.post {
+            val totalW = rootContainer.width
+            val totalH = rootContainer.height
+            if (totalW <= 0 || totalH <= 0) return@post
+            val lp = videoAspectFrame.layoutParams as FrameLayout.LayoutParams
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = (totalW * lf).toInt()
+            lp.topMargin = (totalH * tf).toInt()
+            lp.width = (totalW * wf).toInt()
+            lp.height = (totalH * hf).toInt()
+            videoAspectFrame.layoutParams = lp
+            videoAspectFrame.requestLayout()
+        }
+    }
+
     private fun applyPipBounds(pip: Boolean) {
         isPipMode = pip
         rootContainer.post {
@@ -1118,10 +1140,10 @@ class MainActivity : AppCompatActivity() {
                 lp.height = (totalH * 0.28f).toInt()
             } else {
                 lp.gravity = Gravity.TOP or Gravity.START
-                lp.leftMargin = (totalW * 0.015f).toInt()
-                lp.topMargin = (totalH * 0.072f).toInt()
-                lp.width = (totalW * 0.355f).toInt()
-                lp.height = (totalH * 0.37f).toInt()
+                lp.leftMargin = (totalW * 0.506f).toInt()
+                lp.topMargin = (totalH * 0.084f).toInt()
+                lp.width = (totalW * 0.470f).toInt()
+                lp.height = (totalH * 0.340f).toInt()
             }
             videoAspectFrame.layoutParams = lp
             videoAspectFrame.requestLayout()
@@ -1536,6 +1558,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setPip(pip: Boolean) {
             applyPipBounds(pip)
+        }
+
+        @JavascriptInterface
+        fun setPipRect(leftFrac: Float, topFrac: Float, widthFrac: Float, heightFrac: Float) {
+            applyPipRect(leftFrac, topFrac, widthFrac, heightFrac)
         }
 
         @JavascriptInterface
