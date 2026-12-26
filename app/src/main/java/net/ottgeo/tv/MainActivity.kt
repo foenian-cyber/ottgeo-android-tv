@@ -55,6 +55,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -110,6 +111,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var tsManualAudioSelected: Boolean = false
     @Volatile private var tsSegmentInspected: Boolean = false
     @Volatile private var currentPlayIsHls: Boolean = false
+    @Volatile private var cachedIsVod: Boolean = false
+    @Volatile private var currentPlayReferer: String? = null
     @Volatile private var isApkDownloading: Boolean = false
     @Volatile private var pendingInstallApk: File? = null
     private val tsCrcTable: IntArray = IntArray(256).apply {
@@ -433,6 +436,8 @@ class MainActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (!isPlayingActive) return
                 firstFrameRendered = true
+                val durMs = player.duration
+                cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 refreshCachedAudioTracks(player)
                 val vs = player.videoSize
@@ -471,6 +476,8 @@ class MainActivity : AppCompatActivity() {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
                     }
                     Player.STATE_READY -> {
+                        val durMs = player.duration
+                        cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
                         refreshCachedAudioTracks(player)
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
@@ -493,13 +500,19 @@ class MainActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 val errSeq = currentPlaySeq
-                if (!playerUsesSoftwareVideo && currentPlayUrl.isNotEmpty() && isPlayingActive) {
+                if (isVideoDecoderError(error) && !playerUsesSoftwareVideo && currentPlayUrl.isNotEmpty() && isPlayingActive) {
                     mainHandler.post {
                         if (errSeq == currentPlaySeq && isPlayingActive) switchToSoftwareAndReplay()
                     }
                     return
                 }
-                val msg = JSONObject.quote("სტრიმი მიუწვდომელია (ExoPlayer)")
+                val httpCode = findHttpResponseCode(error)
+                val label = if (httpCode != null) {
+                    "სტრიმი მიუწვდომელია (Exo HTTP $httpCode)"
+                } else {
+                    "სტრიმი მიუწვდომელია (Exo ${error.errorCodeName})"
+                }
+                val msg = JSONObject.quote(label)
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
             }
         })
@@ -671,6 +684,8 @@ class MainActivity : AppCompatActivity() {
             val resp = chain.proceed(req)
             val body = resp.body ?: return@Interceptor resp
             if (!resp.isSuccessful) return@Interceptor resp
+            // Skip in-memory PMT rewriter for VOD HLS segments to avoid multi-MB RAM spikes on TV boxes
+            if (cachedIsVod) return@Interceptor resp
 
             val urlPath = req.url.encodedPath.lowercase()
             val mediaType = body.contentType()
@@ -780,13 +795,39 @@ class MainActivity : AppCompatActivity() {
         switchToSoftwareAndReplay()
     }
 
+    private fun isVideoDecoderError(error: PlaybackException): Boolean {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+            PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED -> true
+            else -> false
+        }
+    }
+
+    private fun findHttpResponseCode(error: Throwable?): Int? {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) {
+                return cur.responseCode
+            }
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
     private fun switchToSoftwareAndReplay() {
         val url = currentPlayUrl
         if (url.isEmpty() || !isPlayingActive) return
         swVideoChannelKeys.add(channelKeyFromUrl(url))
         saveSwVideoKeys()
         evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
-        playInternal(url, preferSoftwareVideo = true)
+        playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer)
     }
 
     private fun isSafePublicHttpUrl(raw: String): Boolean {
@@ -800,7 +841,7 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun playInternal(url: String, preferSoftwareVideo: Boolean, referer: String? = null) {
+    private fun playInternal(url: String, preferSoftwareVideo: Boolean, referer: String? = currentPlayReferer) {
         if (exoPlayer == null || playerUsesSoftwareVideo != preferSoftwareVideo) {
             buildExoPlayer(preferSoftwareVideo)
         }
@@ -1211,7 +1252,7 @@ class MainActivity : AppCompatActivity() {
             try { exoPlayer?.setVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
             if (sleptMs >= STANDBY_RECONNECT_MS && currentPlayUrl.isNotEmpty()) {
                 // Re-prepare stream after TV Standby so stale HLS sockets or destroyed SurfaceView never leave a black screen
-                playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+                playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo, referer = currentPlayReferer)
             } else {
                 setNativeVideoLayerActive(true)
                 try { exoPlayer?.play() } catch (_: Exception) {}
@@ -1317,7 +1358,7 @@ class MainActivity : AppCompatActivity() {
                         "hw" -> false
                         else -> swVideoChannelKeys.contains(channelKeyFromUrl(currentPlayUrl))
                     }
-                    playInternal(currentPlayUrl, preferSoftwareVideo = wantSw)
+                    playInternal(currentPlayUrl, preferSoftwareVideo = wantSw, referer = currentPlayReferer)
                 }
             }
         }
@@ -1506,6 +1547,8 @@ class MainActivity : AppCompatActivity() {
                 currentPlaySeq++
                 isPlayingActive = true
                 currentPlayUrl = trimmed
+                currentPlayReferer = cleanRef
+                cachedIsVod = false
                 tsMuxedLangs = emptyList()
                 tsActiveAudioIdx = 0
                 tsManualAudioSelected = false
@@ -1528,6 +1571,8 @@ class MainActivity : AppCompatActivity() {
                 isPlayingActive = false
                 firstFrameRendered = false
                 currentPlayUrl = ""
+                currentPlayReferer = null
+                cachedIsVod = false
                 cachedBufferSec = 0.0
                 cachedPositionSec = 0.0
                 cachedDurationSec = 0.0
@@ -1644,7 +1689,7 @@ class MainActivity : AppCompatActivity() {
                     refreshCachedAudioTracks(player)
                     evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                     if (currentPlayUrl.isNotEmpty()) {
-                        playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo)
+                        playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo, referer = currentPlayReferer)
                     }
                     return@runOnUiThread
                 }
