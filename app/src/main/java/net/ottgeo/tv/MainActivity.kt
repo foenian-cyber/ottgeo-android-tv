@@ -110,6 +110,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var tsActiveAudioIdx: Int = 0
     @Volatile private var tsManualAudioSelected: Boolean = false
     @Volatile private var tsSegmentInspected: Boolean = false
+    @Volatile private var tsSingleAudioConfirmed: Boolean = false
+    @Volatile private var tsNoPmtCount: Int = 0
+    @Volatile private var jsPaused: Boolean = false
     @Volatile private var currentPlayIsHls: Boolean = false
     @Volatile private var cachedIsVod: Boolean = false
     @Volatile private var currentPlayReferer: String? = null
@@ -684,8 +687,8 @@ class MainActivity : AppCompatActivity() {
             val resp = chain.proceed(req)
             val body = resp.body ?: return@Interceptor resp
             if (!resp.isSuccessful) return@Interceptor resp
-            // Skip in-memory PMT rewriter for VOD HLS segments to avoid multi-MB RAM spikes on TV boxes
-            if (cachedIsVod) return@Interceptor resp
+            // Skip in-memory PMT rewriter for VOD HLS segments and confirmed single-audio Live channels (zero-copy bypass)
+            if (cachedIsVod || tsSingleAudioConfirmed) return@Interceptor resp
 
             val urlPath = req.url.encodedPath.lowercase()
             val mediaType = body.contentType()
@@ -718,6 +721,16 @@ class MainActivity : AppCompatActivity() {
             val wasInspected = tsSegmentInspected
             if (langs.isNotEmpty()) {
                 tsSegmentInspected = true
+                tsNoPmtCount = 0
+                if (langs.size == 1) {
+                    tsSingleAudioConfirmed = true
+                }
+            } else {
+                val miss = tsNoPmtCount + 1
+                tsNoPmtCount = miss
+                if (miss >= 3) {
+                    tsSingleAudioConfirmed = true
+                }
             }
 
             if (langs.size > 1) {
@@ -1250,7 +1263,9 @@ class MainActivity : AppCompatActivity() {
 
         if (isPlayingActive) {
             try { exoPlayer?.setVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
-            if (sleptMs >= STANDBY_RECONNECT_MS && currentPlayUrl.isNotEmpty()) {
+            if (jsPaused) {
+                setNativeVideoLayerActive(true)
+            } else if (sleptMs >= STANDBY_RECONNECT_MS && currentPlayUrl.isNotEmpty()) {
                 // Re-prepare stream after TV Standby so stale HLS sockets or destroyed SurfaceView never leave a black screen
                 playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo, referer = currentPlayReferer)
             } else {
@@ -1549,10 +1564,13 @@ class MainActivity : AppCompatActivity() {
                 currentPlayUrl = trimmed
                 currentPlayReferer = cleanRef
                 cachedIsVod = false
+                jsPaused = false
                 tsMuxedLangs = emptyList()
                 tsActiveAudioIdx = 0
                 tsManualAudioSelected = false
                 tsSegmentInspected = false
+                tsSingleAudioConfirmed = false
+                tsNoPmtCount = 0
                 val wantSw = when (videoDecoderMode) {
                     "sw" -> true
                     "hw" -> false
@@ -1573,6 +1591,9 @@ class MainActivity : AppCompatActivity() {
                 currentPlayUrl = ""
                 currentPlayReferer = null
                 cachedIsVod = false
+                jsPaused = false
+                tsSingleAudioConfirmed = false
+                tsNoPmtCount = 0
                 cachedBufferSec = 0.0
                 cachedPositionSec = 0.0
                 cachedDurationSec = 0.0
@@ -1598,6 +1619,11 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 try { exoPlayer?.play() } catch (_: Exception) {}
             }
+        }
+
+        @JavascriptInterface
+        fun setUserPaused(paused: Boolean) {
+            jsPaused = paused
         }
 
         @JavascriptInterface
@@ -1684,6 +1710,9 @@ class MainActivity : AppCompatActivity() {
                 val player = exoPlayer ?: return@runOnUiThread
                 val muxLangs = tsMuxedLangs
                 if (muxLangs.size > 1 && index in muxLangs.indices) {
+                    if (index == tsActiveAudioIdx && tsManualAudioSelected) {
+                        return@runOnUiThread
+                    }
                     tsActiveAudioIdx = index
                     tsManualAudioSelected = true
                     refreshCachedAudioTracks(player)
