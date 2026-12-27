@@ -1,6 +1,7 @@
 package net.ottgeo.tv
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.pm.ActivityInfo
@@ -116,6 +117,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var currentPlayIsHls: Boolean = false
     @Volatile private var cachedIsVod: Boolean = false
     @Volatile private var currentPlayReferer: String? = null
+    @Volatile private var stoppedByLifecycle: Boolean = false
+    @Volatile private var activePreparedSeq: Int = -1
+    @Volatile private var hwFreezeCheckSeq: Int = -1
     @Volatile private var isApkDownloading: Boolean = false
     @Volatile private var pendingInstallApk: File? = null
     private val tsCrcTable: IntArray = IntArray(256).apply {
@@ -370,6 +374,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isLowRamAndroidDevice(): Boolean {
+        return try {
+            val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
+            val lowRamFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && (am?.isLowRamDevice == true)
+            val memClassLow = (am?.memoryClass ?: 256) <= 192
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            val totalLow = mi.totalMem in 1L..(2200L * 1024L * 1024L)
+            lowRamFlag || memClassLow || totalLow
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isCurrentMediaCallbackValid(player: Player): Boolean {
+        if (!isPlayingActive || activePreparedSeq != currentPlaySeq) return false
+        val tag = player.currentMediaItem?.localConfiguration?.tag
+        return tag == null || tag == currentPlaySeq
+    }
+
     private fun buildExoPlayer(preferSoftwareVideo: Boolean) {
         try {
             exoPlayer?.clearVideoSurfaceView(exoSurfaceView)
@@ -412,12 +436,18 @@ class MainActivity : AppCompatActivity() {
             .setAllowVideoNonSeamlessAdaptiveness(true)
         trackSelector.setParameters(tsParams)
 
-        // Aggressive IPTV segment pre-download (15s min / 60s max forward buffer, 2s fast-start zap, 4.5s rebuffer cushion, 10s back-buffer)
+        // Bounded IPTV buffer profile to prevent OOM/LMK kills on 1–2 GB RAM Android TV boxes
+        val lowRamTv = isLowRamAndroidDevice()
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15000, 60000, 2000, 4500)
-            .setBackBuffer(10000, true)
-            .setTargetBufferBytes(C.LENGTH_UNSET)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBufferDurationsMs(
+                if (lowRamTv) 10000 else 15000,
+                if (lowRamTv) 25000 else 45000,
+                2000,
+                if (lowRamTv) 4000 else 4500
+            )
+            .setBackBuffer(if (lowRamTv) 4000 else 8000, true)
+            .setTargetBufferBytes(if (lowRamTv) 28 * 1024 * 1024 else 52 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
         val audioAttrs = AudioAttributes.Builder()
@@ -437,7 +467,7 @@ class MainActivity : AppCompatActivity() {
 
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                if (!isPlayingActive) return
+                if (!isCurrentMediaCallbackValid(player)) return
                 firstFrameRendered = true
                 val durMs = player.duration
                 cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
@@ -452,7 +482,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (!isPlayingActive) return
+                if (!isCurrentMediaCallbackValid(player)) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
                     if (ratio > 0f && kotlin.math.abs(ratio - lastAspectRatio) > 0.01f) {
@@ -466,14 +496,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                if (isPlayingActive) {
+                if (isCurrentMediaCallbackValid(player)) {
                     refreshCachedAudioTracks(player)
                     evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (!isPlayingActive) return
+                if (!isCurrentMediaCallbackValid(player)) return
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
@@ -487,6 +517,7 @@ class MainActivity : AppCompatActivity() {
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
                         } else if (!playerUsesSoftwareVideo && videoDecoderMode == "auto") {
                             // Only start HW-hang timer AFTER media is buffered & ready (never during network buffering)
+                            hwFreezeCheckSeq = currentPlaySeq
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             mainHandler.postDelayed(hwFreezeCheckRunnable, 4500L)
                         }
@@ -501,6 +532,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (!isCurrentMediaCallbackValid(player)) return
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 val errSeq = currentPlaySeq
                 if (isVideoDecoderError(error) && !playerUsesSoftwareVideo && currentPlayUrl.isNotEmpty() && isPlayingActive) {
@@ -583,7 +615,7 @@ class MainActivity : AppCompatActivity() {
         return map[p] == a || map[a] == p
     }
 
-    private fun rewriteTsAudioPidInPlace(bytes: ByteArray): List<String> {
+    private fun rewriteTsAudioPidInPlace(bytes: ByteArray, dryRun: Boolean = false): List<String> {
         val len = bytes.size
         var off = 0
         while (off + 376 < len && off < 1024 &&
@@ -654,7 +686,7 @@ class MainActivity : AppCompatActivity() {
                     pos += 5 + esLen
                 }
                 if (audioEntries.size > detectedLangs.size) detectedLangs = entryLangs
-                if (audioEntries.size > 1) {
+                if (!dryRun && audioEntries.size > 1) {
                     var targetIdx = tsActiveAudioIdx
                     if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
                         for (k in entryLangs.indices) {
@@ -708,8 +740,43 @@ class MainActivity : AppCompatActivity() {
             }
 
             val contentLen = body.contentLength()
-            if (contentLen in 0L..375L || contentLen > 16_000_000L) {
+            // Cap full-segment heap rewrite at 8 MB to prevent OOM on low-RAM Android TV boxes
+            if (contentLen in 0L..375L || contentLen > 8_000_000L) {
                 return@Interceptor resp
+            }
+
+            // Zero-copy 64 KB discovery peek before reading the full segment into heap
+            if (!tsSegmentInspected) {
+                val peekLangs = try {
+                    val peekBytes = resp.peekBody(65536L).bytes()
+                    if (peekBytes.size >= 376) rewriteTsAudioPidInPlace(peekBytes, dryRun = true) else emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (peekLangs.size == 1) {
+                    tsSegmentInspected = true
+                    tsNoPmtCount = 0
+                    tsSingleAudioConfirmed = true
+                    if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
+                        val pref = preferredAudioLang
+                        mainHandler.post {
+                            val p = exoPlayer ?: return@post
+                            if (tsMuxedLangs.size <= 1 && !tsManualAudioSelected && pref.isNotEmpty()) {
+                                var audioCount = 0
+                                for (g in p.currentTracks.groups) {
+                                    if (g.type == C.TRACK_TYPE_AUDIO) audioCount += g.length
+                                }
+                                if (audioCount > 1) {
+                                    p.trackSelectionParameters = p.trackSelectionParameters
+                                        .buildUpon()
+                                        .setPreferredAudioLanguage(pref)
+                                        .build()
+                                }
+                            }
+                        }
+                    }
+                    return@Interceptor resp
+                }
             }
 
             val bytes = body.bytes()
@@ -804,7 +871,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkHardwareDecoderHang() {
-        if (!isPlayingActive || firstFrameRendered || playerUsesSoftwareVideo || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
+        if (!isPlayingActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || playerUsesSoftwareVideo || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
         switchToSoftwareAndReplay()
     }
 
@@ -870,7 +937,7 @@ class MainActivity : AppCompatActivity() {
         val uri = Uri.parse(url)
         val lower = url.lowercase()
         val isHls = lower.contains(".m3u8") || lower.contains("m3u8?")
-        val itemBuilder = MediaItem.Builder().setUri(uri)
+        val itemBuilder = MediaItem.Builder().setUri(uri).setTag(currentPlaySeq)
         if (isHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -915,6 +982,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             cleanParams.setPreferredAudioLanguage(null)
         }
+        stoppedByLifecycle = false
+        activePreparedSeq = currentPlaySeq
         player.trackSelectionParameters = cleanParams.build()
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -1236,6 +1305,7 @@ class MainActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
             mainHandler.removeCallbacks(telemetryTicker)
             try {
+                if (isPlayingActive) stoppedByLifecycle = true
                 exoPlayer?.playWhenReady = false
                 exoPlayer?.stop()
             } catch (_: Exception) {}
@@ -1265,8 +1335,8 @@ class MainActivity : AppCompatActivity() {
             try { exoPlayer?.setVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
             if (jsPaused) {
                 setNativeVideoLayerActive(true)
-            } else if (sleptMs >= STANDBY_RECONNECT_MS && currentPlayUrl.isNotEmpty()) {
-                // Re-prepare stream after TV Standby so stale HLS sockets or destroyed SurfaceView never leave a black screen
+            } else if ((sleptMs >= STANDBY_RECONNECT_MS || stoppedByLifecycle || exoPlayer?.playbackState == Player.STATE_IDLE) && currentPlayUrl.isNotEmpty()) {
+                // Re-prepare stream after TV Standby or ANY onStop() cycle so ExoPlayer never stays stuck in STATE_IDLE
                 playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo, referer = currentPlayReferer)
             } else {
                 setNativeVideoLayerActive(true)
@@ -1584,6 +1654,9 @@ class MainActivity : AppCompatActivity() {
         fun stop() {
             runOnUiThread {
                 currentPlaySeq++
+                activePreparedSeq = -1
+                hwFreezeCheckSeq = -1
+                stoppedByLifecycle = false
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 mainHandler.removeCallbacks(telemetryTicker)
                 isPlayingActive = false
