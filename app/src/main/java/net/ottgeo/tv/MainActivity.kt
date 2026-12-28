@@ -120,6 +120,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var stoppedByLifecycle: Boolean = false
     @Volatile private var activePreparedSeq: Int = -1
     @Volatile private var hwFreezeCheckSeq: Int = -1
+    @Volatile private var hwTriedInSession: Boolean = false
+    @Volatile private var swTriedInSession: Boolean = false
+    @Volatile private var pendingSwVideoKey: String? = null
     @Volatile private var isApkDownloading: Boolean = false
     @Volatile private var pendingInstallApk: File? = null
     private val tsCrcTable: IntArray = IntArray(256).apply {
@@ -188,7 +191,8 @@ class MainActivity : AppCompatActivity() {
         private const val PORTAL_URL = "https://msx.ottgeo.net/app"
         private const val ALLOWED_PORTAL_HOST = "msx.ottgeo.net"
         private const val PREFS_NAME = "ottgeo_prefs"
-        private const val KEY_SW_VIDEO = "sw_video_keys_v3"
+        private const val KEY_SW_VIDEO = "sw_video_keys_v4"
+        private const val LEGACY_KEY_SW_VIDEO = "sw_video_keys_v3"
         private const val KEY_DEC_MODE = "video_dec_mode"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
         private const val APK_UPDATE_URL = "https://ottgeo.net/ottgeo.apk"
@@ -202,6 +206,9 @@ class MainActivity : AppCompatActivity() {
     private fun loadSwVideoKeys() {
         try {
             val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            if (prefs.contains(LEGACY_KEY_SW_VIDEO)) {
+                prefs.edit().remove(LEGACY_KEY_SW_VIDEO).apply()
+            }
             val saved = prefs.getStringSet(KEY_SW_VIDEO, null)
             if (saved != null) swVideoChannelKeys.addAll(saved)
             val savedMode = prefs.getString(KEY_DEC_MODE, "auto") ?: "auto"
@@ -469,6 +476,13 @@ class MainActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (!isCurrentMediaCallbackValid(player)) return
                 firstFrameRendered = true
+                val commitSwKey = pendingSwVideoKey
+                if (playerUsesSoftwareVideo && commitSwKey != null && videoDecoderMode == "auto") {
+                    pendingSwVideoKey = null
+                    if (swVideoChannelKeys.add(commitSwKey)) {
+                        saveSwVideoKeys()
+                    }
+                }
                 val durMs = player.duration
                 cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
@@ -515,11 +529,12 @@ class MainActivity : AppCompatActivity() {
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-                        } else if (!playerUsesSoftwareVideo && videoDecoderMode == "auto") {
-                            // Only start HW-hang timer AFTER media is buffered & ready (never during network buffering)
+                        } else if (videoDecoderMode == "auto" && player.playWhenReady) {
+                            // Only start video-hang timer AFTER media is buffered & ready (never during network buffering)
+                            // HW gets 6000ms for heavy 5-6 MB 1080i MBAFF non-IDR segments; SW gets 5500ms so audio-only hangs fail fast
                             hwFreezeCheckSeq = currentPlaySeq
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
-                            mainHandler.postDelayed(hwFreezeCheckRunnable, 4500L)
+                            mainHandler.postDelayed(hwFreezeCheckRunnable, if (playerUsesSoftwareVideo) 5500L else 6000L)
                         }
                     }
                     Player.STATE_ENDED -> {
@@ -535,11 +550,28 @@ class MainActivity : AppCompatActivity() {
                 if (!isCurrentMediaCallbackValid(player)) return
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 val errSeq = currentPlaySeq
-                if (isVideoDecoderError(error) && !playerUsesSoftwareVideo && currentPlayUrl.isNotEmpty() && isPlayingActive) {
-                    mainHandler.post {
-                        if (errSeq == currentPlaySeq && isPlayingActive) switchToSoftwareAndReplay()
+                if (isVideoDecoderError(error) && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty() && isPlayingActive) {
+                    if (!playerUsesSoftwareVideo && !swTriedInSession) {
+                        mainHandler.post {
+                            if (errSeq == currentPlaySeq && isPlayingActive) switchToSoftwareAndReplay()
+                        }
+                        return
                     }
-                    return
+                    if (playerUsesSoftwareVideo) {
+                        pendingSwVideoKey = null
+                        if (swVideoChannelKeys.remove(channelKeyFromUrl(currentPlayUrl))) {
+                            saveSwVideoKeys()
+                        }
+                        if (!hwTriedInSession) {
+                            hwTriedInSession = true
+                            mainHandler.post {
+                                if (errSeq == currentPlaySeq && isPlayingActive) {
+                                    playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer)
+                                }
+                            }
+                            return
+                        }
+                    }
                 }
                 val httpCode = findHttpResponseCode(error)
                 val label = if (httpCode != null) {
@@ -871,8 +903,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkHardwareDecoderHang() {
-        if (!isPlayingActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || playerUsesSoftwareVideo || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
-        switchToSoftwareAndReplay()
+        if (!isPlayingActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || jsPaused || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
+        val p = exoPlayer ?: return
+        if (!p.playWhenReady) return
+        val key = channelKeyFromUrl(currentPlayUrl)
+        if (!playerUsesSoftwareVideo) {
+            hwTriedInSession = true
+            if (!swTriedInSession) {
+                switchToSoftwareAndReplay()
+                return
+            }
+        } else {
+            swTriedInSession = true
+            pendingSwVideoKey = null
+            if (swVideoChannelKeys.remove(key)) {
+                saveSwVideoKeys()
+            }
+            if (!hwTriedInSession) {
+                hwTriedInSession = true
+                playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer)
+                return
+            }
+        }
+        val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (Exo NO_VIDEO)")
+        evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
     }
 
     private fun isVideoDecoderError(error: PlaybackException): Boolean {
@@ -904,8 +958,10 @@ class MainActivity : AppCompatActivity() {
     private fun switchToSoftwareAndReplay() {
         val url = currentPlayUrl
         if (url.isEmpty() || !isPlayingActive) return
-        swVideoChannelKeys.add(channelKeyFromUrl(url))
-        saveSwVideoKeys()
+        hwTriedInSession = true
+        swTriedInSession = true
+        // Do NOT persist into swVideoChannelKeys until SW actually renders its first video frame
+        pendingSwVideoKey = channelKeyFromUrl(url)
         evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
         playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer)
     }
@@ -1646,6 +1702,9 @@ class MainActivity : AppCompatActivity() {
                     "hw" -> false
                     else -> swVideoChannelKeys.contains(channelKeyFromUrl(trimmed))
                 }
+                hwTriedInSession = !wantSw
+                swTriedInSession = wantSw
+                pendingSwVideoKey = null
                 playInternal(trimmed, preferSoftwareVideo = wantSw, referer = cleanRef)
             }
         }
@@ -1656,6 +1715,9 @@ class MainActivity : AppCompatActivity() {
                 currentPlaySeq++
                 activePreparedSeq = -1
                 hwFreezeCheckSeq = -1
+                hwTriedInSession = false
+                swTriedInSession = false
+                pendingSwVideoKey = null
                 stoppedByLifecycle = false
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 mainHandler.removeCallbacks(telemetryTicker)
