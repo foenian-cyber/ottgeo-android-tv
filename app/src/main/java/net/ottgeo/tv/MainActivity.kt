@@ -120,6 +120,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var stoppedByLifecycle: Boolean = false
     @Volatile private var activePreparedSeq: Int = -1
     @Volatile private var hwFreezeCheckSeq: Int = -1
+    @Volatile private var readyProbeStartPosMs: Long = -1L
+    @Volatile private var readyProbeElapsedMs: Long = 0L
     @Volatile private var hwTriedInSession: Boolean = false
     @Volatile private var swTriedInSession: Boolean = false
     @Volatile private var pendingSwVideoKey: String? = null
@@ -200,6 +202,10 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_UPD_BASE_SIG = "apk_upd_base_sig"
         private const val BOOT_TIMEOUT_MS = 15_000L
         private const val STANDBY_RECONNECT_MS = 10_000L
+        private const val VIDEO_HANG_POLL_MS = 500L
+        private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
+        private const val VIDEO_HANG_HW_MAX_MS = 6000L
+        private const val VIDEO_HANG_SW_MAX_MS = 4500L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -476,6 +482,8 @@ class MainActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (!isCurrentMediaCallbackValid(player)) return
                 firstFrameRendered = true
+                readyProbeStartPosMs = -1L
+                readyProbeElapsedMs = 0L
                 val commitSwKey = pendingSwVideoKey
                 if (playerUsesSoftwareVideo && commitSwKey != null && videoDecoderMode == "auto") {
                     pendingSwVideoKey = null
@@ -528,13 +536,17 @@ class MainActivity : AppCompatActivity() {
                         refreshCachedAudioTracks(player)
                         if (firstFrameRendered) {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                            readyProbeStartPosMs = -1L
+                            readyProbeElapsedMs = 0L
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
                         } else if (videoDecoderMode == "auto" && player.playWhenReady) {
-                            // Only start video-hang timer AFTER media is buffered & ready (never during network buffering)
-                            // HW gets 6000ms for heavy 5-6 MB 1080i MBAFF non-IDR segments; SW gets 5500ms so audio-only hangs fail fast
+                            // Poll every 500ms AFTER STATE_READY (never during network buffering):
+                            // if audio/position advances >= 2000ms with zero video frames, fail fast instead of waiting 6s blindly
                             hwFreezeCheckSeq = currentPlaySeq
+                            readyProbeStartPosMs = player.currentPosition.coerceAtLeast(0L)
+                            readyProbeElapsedMs = 0L
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
-                            mainHandler.postDelayed(hwFreezeCheckRunnable, if (playerUsesSoftwareVideo) 5500L else 6000L)
+                            mainHandler.postDelayed(hwFreezeCheckRunnable, VIDEO_HANG_POLL_MS)
                         }
                     }
                     Player.STATE_ENDED -> {
@@ -549,6 +561,8 @@ class MainActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (!isCurrentMediaCallbackValid(player)) return
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                readyProbeStartPosMs = -1L
+                readyProbeElapsedMs = 0L
                 val errSeq = currentPlaySeq
                 if (isVideoDecoderError(error) && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty() && isPlayingActive) {
                     if (!playerUsesSoftwareVideo && !swTriedInSession) {
@@ -905,11 +919,30 @@ class MainActivity : AppCompatActivity() {
     private fun checkHardwareDecoderHang() {
         if (!isPlayingActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || jsPaused || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
         val p = exoPlayer ?: return
-        if (!p.playWhenReady) return
+        if (!p.playWhenReady || p.playbackState != Player.STATE_READY) {
+            readyProbeStartPosMs = -1L
+            readyProbeElapsedMs = 0L
+            return
+        }
+        readyProbeElapsedMs += VIDEO_HANG_POLL_MS
+        val curPosMs = p.currentPosition.coerceAtLeast(0L)
+        val audioAdvancingWithoutVideo = readyProbeStartPosMs >= 0L && (curPosMs - readyProbeStartPosMs) >= VIDEO_HANG_AUDIO_ADV_MS
+        val maxWaitMs = if (playerUsesSoftwareVideo) VIDEO_HANG_SW_MAX_MS else VIDEO_HANG_HW_MAX_MS
+        if (!audioAdvancingWithoutVideo && readyProbeElapsedMs < maxWaitMs) {
+            mainHandler.postDelayed(hwFreezeCheckRunnable, VIDEO_HANG_POLL_MS)
+            return
+        }
+        readyProbeStartPosMs = -1L
+        readyProbeElapsedMs = 0L
         val key = channelKeyFromUrl(currentPlayUrl)
         if (!playerUsesSoftwareVideo) {
             hwTriedInSession = true
-            if (!swTriedInSession) {
+            val vf = p.videoFormat
+            val isFhdOrAbove = vf != null && (vf.width >= 1920 || vf.height >= 1080)
+            // On low-RAM Android TV boxes, Google's SW H.264 decoder cannot handle FHD 1080i MBAFF smoothly:
+            // skip the expensive 7-10s SW rebuild/re-download and emit NO_VIDEO immediately for fast mirror failover
+            val skipSw = isFhdOrAbove && isLowRamAndroidDevice()
+            if (!swTriedInSession && !skipSw) {
                 switchToSoftwareAndReplay()
                 return
             }
@@ -1040,6 +1073,9 @@ class MainActivity : AppCompatActivity() {
         }
         stoppedByLifecycle = false
         activePreparedSeq = currentPlaySeq
+        hwFreezeCheckSeq = -1
+        readyProbeStartPosMs = -1L
+        readyProbeElapsedMs = 0L
         player.trackSelectionParameters = cleanParams.build()
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -1705,6 +1741,8 @@ class MainActivity : AppCompatActivity() {
                 hwTriedInSession = !wantSw
                 swTriedInSession = wantSw
                 pendingSwVideoKey = null
+                readyProbeStartPosMs = -1L
+                readyProbeElapsedMs = 0L
                 playInternal(trimmed, preferSoftwareVideo = wantSw, referer = cleanRef)
             }
         }
@@ -1718,6 +1756,8 @@ class MainActivity : AppCompatActivity() {
                 hwTriedInSession = false
                 swTriedInSession = false
                 pendingSwVideoKey = null
+                readyProbeStartPosMs = -1L
+                readyProbeElapsedMs = 0L
                 stoppedByLifecycle = false
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 mainHandler.removeCallbacks(telemetryTicker)
