@@ -267,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         okHttpClient = OkHttpClient.Builder()
             .connectionPool(sharedPool)
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -449,18 +449,19 @@ class MainActivity : AppCompatActivity() {
             .setAllowVideoNonSeamlessAdaptiveness(true)
         trackSelector.setParameters(tsParams)
 
-        // Bounded IPTV buffer profile to prevent OOM/LMK kills on 1–2 GB RAM Android TV boxes
+        // Balanced IPTV buffer profile: guarantee minBufferMs forward cushion (prioritizeTimeOverSizeThresholds=true)
+        // while keeping a safe RAM ceiling above minBufferMs to prevent OOM/LMK kills on 1–2 GB RAM Android TV boxes
         val lowRamTv = isLowRamAndroidDevice()
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (lowRamTv) 10000 else 15000,
-                if (lowRamTv) 25000 else 45000,
+                if (lowRamTv) 12000 else 15000,
+                if (lowRamTv) 35000 else 60000,
                 2000,
-                if (lowRamTv) 4000 else 4500
+                if (lowRamTv) 4500 else 5000
             )
             .setBackBuffer(if (lowRamTv) 4000 else 8000, true)
-            .setTargetBufferBytes(if (lowRamTv) 28 * 1024 * 1024 else 52 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
+            .setTargetBufferBytes(if (lowRamTv) 48 * 1024 * 1024 else 80 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val audioAttrs = AudioAttributes.Builder()
@@ -496,8 +497,8 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 refreshCachedAudioTracks(player)
                 val vs = player.videoSize
-                val w = if (vs.width > 0) vs.width else 1920
-                val h = if (vs.height > 0) vs.height else 1080
+                val w = if (vs.width > 0) vs.width else 0
+                val h = if (vs.height > 0) vs.height else 0
 
                 evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
                 evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
@@ -999,14 +1000,39 @@ class MainActivity : AppCompatActivity() {
         playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer)
     }
 
+    private fun isPrivateOrBlockedHost(rawHost: String): Boolean {
+        val h = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+        if (h.isBlank()) return true
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true
+        if (Regex("^(0x[0-9a-f]+|\\d+)$", RegexOption.IGNORE_CASE).matches(h)) return true
+        if (h.contains(":")) {
+            return h == "::" || h == "::1" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")
+        }
+        val m = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$").matchEntire(h)
+        if (m != null) {
+            val a = m.groupValues[1].toInt()
+            val b = m.groupValues[2].toInt()
+            val c = m.groupValues[3].toInt()
+            val d = m.groupValues[4].toInt()
+            if (a > 255 || b > 255 || c > 255 || d > 255) return true
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 100 && b in 64..127) return true // CGNAT
+            if (a == 169 && b == 254) return true // Link-local / Cloud metadata
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+            if (a >= 224) return true // Multicast / Reserved
+        }
+        return false
+    }
+
     private fun isSafePublicHttpUrl(raw: String): Boolean {
         val uri = try { Uri.parse(raw) } catch (_: Exception) { null } ?: return false
         val scheme = uri.scheme?.lowercase() ?: return false
         val host = uri.host?.lowercase()?.trim() ?: ""
         if ((scheme != "http" && scheme != "https") || host.isBlank()) return false
-        if (host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" ||
-            host == "169.254.169.254" || host == "::1" || host == "[::1]"
-        ) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        if (isPrivateOrBlockedHost(host)) return false
         return true
     }
 
@@ -1355,9 +1381,9 @@ class MainActivity : AppCompatActivity() {
                 lp.height = (totalH * 0.28f).toInt()
             } else {
                 lp.gravity = Gravity.TOP or Gravity.START
-                lp.leftMargin = (totalW * 0.506f).toInt()
+                lp.leftMargin = (totalW * 0.607f).toInt()
                 lp.topMargin = (totalH * 0.084f).toInt()
-                lp.width = (totalW * 0.470f).toInt()
+                lp.width = (totalW * 0.369f).toInt()
                 lp.height = (totalH * 0.340f).toInt()
             }
             videoAspectFrame.layoutParams = lp
@@ -1463,7 +1489,7 @@ class MainActivity : AppCompatActivity() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                 pendingInstallApk = apkFile
-                val msg = JSONObject.quote("ჩართეთ „უცნობი აპების ინსტალაცია“ OTT Georgia-სთვის")
+                val msg = JSONObject.quote("ჩართეთ „უცნობი აპების ინსტალაცია“ OTTGEO-სთვის")
                 evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(100,$msg,false);")
                 val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                 permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1767,6 +1793,10 @@ class MainActivity : AppCompatActivity() {
                 currentPlayReferer = null
                 cachedIsVod = false
                 jsPaused = false
+                tsMuxedLangs = emptyList()
+                tsActiveAudioIdx = 0
+                tsManualAudioSelected = false
+                tsSegmentInspected = false
                 tsSingleAudioConfirmed = false
                 tsNoPmtCount = 0
                 cachedBufferSec = 0.0
@@ -1893,6 +1923,13 @@ class MainActivity : AppCompatActivity() {
                     refreshCachedAudioTracks(player)
                     evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                     if (currentPlayUrl.isNotEmpty()) {
+                        currentPlaySeq++
+                        hwTriedInSession = !playerUsesSoftwareVideo
+                        swTriedInSession = playerUsesSoftwareVideo
+                        pendingSwVideoKey = null
+                        readyProbeStartPosMs = -1L
+                        readyProbeElapsedMs = 0L
+                        mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                         playInternal(currentPlayUrl, preferSoftwareVideo = playerUsesSoftwareVideo, referer = currentPlayReferer)
                     }
                     return@runOnUiThread
