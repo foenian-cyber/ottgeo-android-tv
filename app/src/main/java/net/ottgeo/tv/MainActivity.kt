@@ -1957,6 +1957,80 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun openExternalPlayer(url: String, title: String): Boolean {
+            val trimmed = url.trim()
+            if (!isSafePublicHttpUrl(trimmed)) return false
+            val safeTitle = title.trim().take(120)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(trimmed), "video/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (safeTitle.isNotEmpty()) putExtra("title", safeTitle)
+            }
+            val handlers = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.queryIntentActivities(
+                        viewIntent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (handlers.isEmpty()) return false
+            runOnUiThread {
+                try {
+                    currentPlaySeq++
+                    activePreparedSeq = -1
+                    hwFreezeCheckSeq = -1
+                    hwTriedInSession = false
+                    swTriedInSession = false
+                    pendingSwVideoKey = null
+                    readyProbeStartPosMs = -1L
+                    readyProbeElapsedMs = 0L
+                    stoppedByLifecycle = false
+                    mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+                    mainHandler.removeCallbacks(telemetryTicker)
+                    isPlayingActive = false
+                    firstFrameRendered = false
+                    currentPlayUrl = ""
+                    currentPlayReferer = null
+                    cachedIsVod = false
+                    jsPaused = false
+                    tsMuxedLangs = emptyList()
+                    tsActiveAudioIdx = 0
+                    tsManualAudioSelected = false
+                    tsSegmentInspected = false
+                    tsSingleAudioConfirmed = false
+                    tsNoPmtCount = 0
+                    cachedBufferSec = 0.0
+                    cachedPositionSec = 0.0
+                    cachedDurationSec = 0.0
+                    cachedFps = 0f
+                    cachedAudioTracksJson = "[]"
+                    try {
+                        exoPlayer?.stop()
+                        exoPlayer?.clearMediaItems()
+                    } catch (_: Exception) {}
+                    setNativeVideoLayerActive(false)
+                    val launchIntent = if (handlers.size > 1) {
+                        Intent.createChooser(viewIntent, "აირჩიეთ ფლეერი").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    } else {
+                        viewIntent
+                    }
+                    startActivity(launchIntent)
+                } catch (_: Exception) {
+                    evalJs("if(window.showToast)showToast('გარე ფლეერი ვერ გაიხსნა');")
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
         fun enterPip(): Boolean {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevisionDevice() &&
                 packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
