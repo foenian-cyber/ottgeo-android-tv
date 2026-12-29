@@ -231,7 +231,7 @@ class MainActivity : AppCompatActivity() {
         private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
         private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val VLC_START_TIMEOUT_MS = 12_000L
+        private const val VLC_START_TIMEOUT_MS = 9_000L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -473,9 +473,9 @@ class MainActivity : AppCompatActivity() {
         vlcPlayer?.let { return it }
         return try {
             val opts = ArrayList<String>().apply {
-                add("--network-caching=2500")
-                add("--live-caching=2500")
-                add("--file-caching=2000")
+                add("--network-caching=1500")
+                add("--live-caching=1500")
+                add("--file-caching=1500")
                 add("--no-stats")
                 add("--no-osd")
                 add("--no-snapshot-preview")
@@ -618,8 +618,8 @@ class MainActivity : AppCompatActivity() {
             applyVlcScaleMode()
             val media = Media(vlc, Uri.parse(url))
             media.setHWDecoderEnabled(false, false)
-            media.addOption(":network-caching=2500")
-            media.addOption(":live-caching=2500")
+            media.addOption(":network-caching=1500")
+            media.addOption(":live-caching=1500")
             media.addOption(":avcodec-threads=0")
             media.addOption(":deinterlace=1")
             media.addOption(":deinterlace-mode=${if (isLowRamAndroidDevice()) "blend" else "yadif"}")
@@ -2044,6 +2044,40 @@ class MainActivity : AppCompatActivity() {
                         .remove(KEY_VLC_VIDEO)
                         .apply()
                 } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun hasVlcKey(url: String): Boolean {
+            return try {
+                vlcVideoChannelKeys.contains(channelKeyFromUrl(url.trim()))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun playVlc(url: String) {
+            playVlcWithHeaders(url, "")
+        }
+
+        @JavascriptInterface
+        fun playVlcWithHeaders(url: String, referer: String) {
+            val trimmed = url.trim()
+            if (!isSafePublicHttpUrl(trimmed)) return
+            val cleanRef = referer.trim().takeIf { it.isNotEmpty() && isSafePublicHttpUrl(it) }
+            runOnUiThread {
+                currentPlaySeq++
+                isPlayingActive = true
+                currentPlayUrl = trimmed
+                currentPlayReferer = cleanRef
+                cachedIsVod = false
+                jsPaused = false
+                vlcTriedInSession = true
+                if (!startVlcPlayback(trimmed, cleanRef, notifyFallback = false)) {
+                    val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
+                    evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                }
             }
         }
 
