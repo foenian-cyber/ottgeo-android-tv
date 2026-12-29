@@ -114,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     private var vlcPlayer: VlcMediaPlayer? = null
     @Volatile private var isVlcActive: Boolean = false
     @Volatile private var vlcFirstFrameRendered: Boolean = false
+    @Volatile private var vlcIsBuffering: Boolean = false
     @Volatile private var vlcTriedInSession: Boolean = false
     @Volatile private var pendingVlcKey: String? = null
     private val vlcVideoChannelKeys = HashSet<String>()
@@ -231,7 +232,8 @@ class MainActivity : AppCompatActivity() {
         private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
         private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val VLC_START_TIMEOUT_MS = 9_000L
+        private const val VLC_CACHE_MS = 3000
+        private const val VLC_START_TIMEOUT_MS = 10_500L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -469,13 +471,23 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
+    private fun updateVlcFps(vp: VlcMediaPlayer) {
+        try {
+            val vt = vp.currentVideoTrack
+            if (vt != null && vt.frameRateDen > 0) {
+                val f = vt.frameRateNum.toFloat() / vt.frameRateDen.toFloat()
+                if (f in 1f..120f) cachedFps = f
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun ensureVlcInitialized(): VlcMediaPlayer? {
         vlcPlayer?.let { return it }
         return try {
             val opts = ArrayList<String>().apply {
-                add("--network-caching=1500")
-                add("--live-caching=1500")
-                add("--file-caching=1500")
+                add("--network-caching=$VLC_CACHE_MS")
+                add("--live-caching=$VLC_CACHE_MS")
+                add("--file-caching=2000")
                 add("--no-stats")
                 add("--no-osd")
                 add("--no-snapshot-preview")
@@ -491,14 +503,18 @@ class MainActivity : AppCompatActivity() {
                 if (!isVlcActive || !isPlayingActive) return@setEventListener
                 when (ev.type) {
                     VlcMediaPlayer.Event.Buffering -> {
-                        val isBuf = ev.buffering < 100f
-                        if (isBuf && !vlcFirstFrameRendered) {
-                            evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
-                        } else if (!isBuf) {
-                            evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                        val pct = ev.buffering.coerceIn(0f, 100f)
+                        cachedBufferSec = (pct / 100.0) * (VLC_CACHE_MS / 1000.0)
+                        val isBuf = pct < 100f
+                        if (isBuf != vlcIsBuffering || !vlcFirstFrameRendered) {
+                            vlcIsBuffering = isBuf
+                            evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering($isBuf);")
                         }
                     }
                     VlcMediaPlayer.Event.Playing -> {
+                        vlcIsBuffering = false
+                        if (cachedBufferSec <= 0.0) cachedBufferSec = VLC_CACHE_MS / 1000.0
+                        updateVlcFps(vp)
                         refreshCachedVlcAudioTracks(vp)
                         evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                         val vt = vp.currentVideoTrack
@@ -508,6 +524,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     VlcMediaPlayer.Event.Vout -> {
                         if (ev.voutCount > 0) {
+                            updateVlcFps(vp)
                             val vt = vp.currentVideoTrack
                             if (vt != null && vt.width > 0 && vt.height > 0) {
                                 commitVlcVideoReady(vt.width, vt.height)
@@ -519,6 +536,10 @@ class MainActivity : AppCompatActivity() {
                         val lMs = vp.length
                         if (tMs >= 0L) cachedPositionSec = tMs / 1000.0
                         if (lMs > 0L) cachedDurationSec = lMs / 1000.0
+                        if (!vlcIsBuffering && cachedBufferSec <= 0.0) {
+                            cachedBufferSec = VLC_CACHE_MS / 1000.0
+                        }
+                        if (cachedFps <= 0f) updateVlcFps(vp)
                         if (!vlcFirstFrameRendered) {
                             val vt = vp.currentVideoTrack
                             if (vt != null && vt.width > 0 && vt.height > 0) {
@@ -571,7 +592,10 @@ class MainActivity : AppCompatActivity() {
                 saveVlcVideoKeys()
             }
         }
-        vlcPlayer?.let { refreshCachedVlcAudioTracks(it) }
+        vlcPlayer?.let {
+            updateVlcFps(it)
+            refreshCachedVlcAudioTracks(it)
+        }
         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
         evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
     }
@@ -580,6 +604,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
         isVlcActive = false
         vlcFirstFrameRendered = false
+        vlcIsBuffering = false
         pendingVlcKey = null
         try {
             vlcPlayer?.stop()
@@ -601,6 +626,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
         isVlcActive = true
         vlcFirstFrameRendered = false
+        vlcIsBuffering = true
         pendingVlcKey = channelKeyFromUrl(url)
         cachedBufferSec = 0.0
         cachedPositionSec = 0.0
@@ -618,8 +644,8 @@ class MainActivity : AppCompatActivity() {
             applyVlcScaleMode()
             val media = Media(vlc, Uri.parse(url))
             media.setHWDecoderEnabled(false, false)
-            media.addOption(":network-caching=1500")
-            media.addOption(":live-caching=1500")
+            media.addOption(":network-caching=$VLC_CACHE_MS")
+            media.addOption(":live-caching=$VLC_CACHE_MS")
             media.addOption(":avcodec-threads=0")
             media.addOption(":deinterlace=1")
             media.addOption(":deinterlace-mode=${if (isLowRamAndroidDevice()) "blend" else "yadif"}")
