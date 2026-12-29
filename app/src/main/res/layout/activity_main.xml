@@ -21,6 +21,13 @@
             android:visibility="invisible" />
     </androidx.media3.ui.AspectRatioFrameLayout>
 
+    <org.videolan.libvlc.util.VLCVideoLayout
+        android:id="@+id/vlc_video_layout"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center"
+        android:visibility="invisible" />
+
     <WebView
         android:id="@+id/web_view"
         android:layout_width="match_parent"
