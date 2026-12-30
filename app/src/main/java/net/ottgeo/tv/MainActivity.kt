@@ -369,6 +369,7 @@ class MainActivity : AppCompatActivity() {
         private const val APK_UPDATE_URL = "https://ottgeo.net/ottgeo.apk"
         private const val KEY_UPD_BASE_VER = "apk_upd_base_ver"
         private const val KEY_UPD_BASE_SIG = "apk_upd_base_sig"
+        private const val KEY_UPD_INSTALLED_AT = "apk_upd_installed_at"
         private const val BOOT_TIMEOUT_MS = 15_000L
         private const val STANDBY_RECONNECT_MS = 10_000L
         private const val VIDEO_HANG_POLL_MS = 500L
@@ -2164,9 +2165,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.8"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.9"
         } catch (_: Exception) {
-            "2.6.8"
+            "2.6.9"
         }
     }
 
@@ -2893,18 +2894,29 @@ class MainActivity : AppCompatActivity() {
                         val pkgInfo = packageManager.getPackageInfo(packageName, 0)
                         val installedAtMs = pkgInfo.lastUpdateTime
                         val curVerCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
+                        val installedApkBytes = try { File(applicationInfo.sourceDir).length() } catch (_: Exception) { -1L }
 
                         val rawSig = "$lastModHeader|$etagHeader|$contentLen"
                         val contentSig = if (etagHeader.isNotEmpty() || contentLen > 0L) "$etagHeader|$contentLen" else ""
                         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                         val savedVer = prefs.getLong(KEY_UPD_BASE_VER, -1L)
+                        val savedInstalledAt = prefs.getLong(KEY_UPD_INSTALLED_AT, -1L)
                         val savedSig = prefs.getString(KEY_UPD_BASE_SIG, "") ?: ""
 
-                        val hasUpdate: Boolean = if (contentSig.isNotEmpty()) {
-                            if (savedVer != curVerCode || savedSig.isEmpty()) {
-                                // Record baseline for newly installed version; avoid clock-skew infinite update loops
+                        val hasUpdate: Boolean = if (contentLen > 0L && installedApkBytes > 0L && installedApkBytes == contentLen) {
+                            // Exact installed APK byte-size matches server binary — immune to clock skew & same-versionCode re-installs
+                            prefs.edit()
+                                .putLong(KEY_UPD_BASE_VER, curVerCode)
+                                .putLong(KEY_UPD_INSTALLED_AT, installedAtMs)
+                                .apply { if (contentSig.isNotEmpty()) putString(KEY_UPD_BASE_SIG, contentSig) }
+                                .apply()
+                            false
+                        } else if (contentSig.isNotEmpty()) {
+                            if (savedVer != curVerCode || savedInstalledAt != installedAtMs || savedSig.isEmpty()) {
+                                // Record baseline for newly installed build (including same-versionCode overwrite)
                                 prefs.edit()
                                     .putLong(KEY_UPD_BASE_VER, curVerCode)
+                                    .putLong(KEY_UPD_INSTALLED_AT, installedAtMs)
                                     .putString(KEY_UPD_BASE_SIG, contentSig)
                                     .apply()
                                 installedAtMs > 1_700_000_000_000L &&
