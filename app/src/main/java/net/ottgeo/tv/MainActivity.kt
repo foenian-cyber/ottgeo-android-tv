@@ -86,7 +86,6 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 @OptIn(UnstableApi::class)
@@ -117,11 +116,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var vlcFirstFrameRendered: Boolean = false
     @Volatile private var vlcIsBuffering: Boolean = false
     @Volatile private var vlcTriedInSession: Boolean = false
-    @Volatile private var vlcUsingSwDecoder: Boolean = false
-    @Volatile private var vlcHwTriedInSession: Boolean = false
-    private data class VlcKeyEntry(val mode: String, val ts: Long)
     @Volatile private var pendingVlcKey: String? = null
-    private val vlcVideoChannelKeys = ConcurrentHashMap<String, VlcKeyEntry>()
+    private val vlcVideoChannelKeys = HashSet<String>()
     private var okHttpClient: OkHttpClient? = null
     private var hlsOkHttpClient: OkHttpClient? = null
     @Volatile private var tsMuxedLangs: List<String> = emptyList()
@@ -180,15 +176,9 @@ class MainActivity : AppCompatActivity() {
     }
     private val vlcStartWatchdogRunnable = Runnable {
         if (isPlayingActive && isVlcActive && !vlcFirstFrameRendered && !jsPaused) {
-            if (!vlcUsingSwDecoder && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty()) {
-                vlcHwTriedInSession = true
-                if (startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSw = true)) {
-                    return@Runnable
-                }
-            }
             val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
             pendingVlcKey = null
-            if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
+            if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey)) {
                 saveVlcVideoKeys()
             }
             stopVlcInternal()
@@ -229,10 +219,8 @@ class MainActivity : AppCompatActivity() {
         private const val ALLOWED_PORTAL_HOST = "msx.ottgeo.net"
         private const val PREFS_NAME = "ottgeo_prefs"
         private const val KEY_SW_VIDEO = "sw_video_keys_v4"
-        private const val KEY_VLC_VIDEO = "vlc_video_keys_v2"
-        private const val LEGACY_KEY_VLC_VIDEO = "vlc_video_keys_v1"
+        private const val KEY_VLC_VIDEO = "vlc_video_keys_v1"
         private const val LEGACY_KEY_SW_VIDEO = "sw_video_keys_v3"
-        private const val VLC_KEY_TTL_MS = 6L * 60L * 60L * 1000L
         private const val KEY_DEC_MODE = "video_dec_mode"
         private const val USER_AGENT = "OTT-Play/1.0 (Linux; Android)"
         private const val APK_UPDATE_URL = "https://ottgeo.net/ottgeo.apk"
@@ -244,9 +232,8 @@ class MainActivity : AppCompatActivity() {
         private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
         private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val VLC_CACHE_MS = 4500
-        private const val VLC_HW_START_TIMEOUT_MS = 4_000L
-        private const val VLC_START_TIMEOUT_MS = 9_500L
+        private const val VLC_CACHE_MS = 3000
+        private const val VLC_START_TIMEOUT_MS = 10_500L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -256,83 +243,25 @@ class MainActivity : AppCompatActivity() {
             if (prefs.contains(LEGACY_KEY_SW_VIDEO)) {
                 prefs.edit().remove(LEGACY_KEY_SW_VIDEO).apply()
             }
-            if (prefs.contains(LEGACY_KEY_VLC_VIDEO)) {
-                prefs.edit().remove(LEGACY_KEY_VLC_VIDEO).apply()
-            }
             val saved = prefs.getStringSet(KEY_SW_VIDEO, null)
             if (saved != null) swVideoChannelKeys.addAll(saved)
-            val nowMs = System.currentTimeMillis()
             val savedVlc = prefs.getStringSet(KEY_VLC_VIDEO, null)
-            if (savedVlc != null) {
-                for (entry in savedVlc) {
-                    val lastSep = entry.lastIndexOf('|')
-                    if (lastSep <= 0) continue
-                    val ts = entry.substring(lastSep + 1).toLongOrNull() ?: 0L
-                    if (ts <= 0L || (nowMs - ts) > VLC_KEY_TTL_MS) continue
-                    val head = entry.substring(0, lastSep)
-                    val modeSep = head.lastIndexOf('|')
-                    if (modeSep > 0) {
-                        val maybeMode = head.substring(modeSep + 1)
-                        val k = head.substring(0, modeSep)
-                        if (k.isNotEmpty() && (maybeMode == "hw" || maybeMode == "sw")) {
-                            vlcVideoChannelKeys[k] = VlcKeyEntry(maybeMode, ts)
-                            continue
-                        }
-                    }
-                    if (head.isNotEmpty()) {
-                        vlcVideoChannelKeys[head] = VlcKeyEntry("hw", ts)
-                    }
-                }
-            }
+            if (savedVlc != null) vlcVideoChannelKeys.addAll(savedVlc)
             val savedMode = prefs.getString(KEY_DEC_MODE, "auto") ?: "auto"
             videoDecoderMode = if (savedMode == "hw" || savedMode == "sw") savedMode else "auto"
         } catch (_: Exception) {}
     }
 
-    private fun getFreshVlcMode(key: String): String? {
-        if (key.isEmpty()) return null
-        val entry = vlcVideoChannelKeys[key] ?: return null
-        if ((System.currentTimeMillis() - entry.ts) > VLC_KEY_TTL_MS) {
-            vlcVideoChannelKeys.remove(key)
-            saveVlcVideoKeys()
-            return null
-        }
-        return entry.mode
-    }
-
-    private fun hasFreshVlcKey(key: String): Boolean {
-        return getFreshVlcMode(key) != null
-    }
-
     private fun saveVlcVideoKeys() {
         try {
-            val nowMs = System.currentTimeMillis()
-            val snapshot = ArrayList<Pair<String, VlcKeyEntry>>()
-            val it = vlcVideoChannelKeys.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                if ((nowMs - e.value.ts) > VLC_KEY_TTL_MS) {
-                    it.remove()
-                } else {
-                    snapshot.add(Pair(e.key, e.value))
-                }
-            }
-            val capped = if (snapshot.size > 100) {
-                snapshot.sortByDescending { it.second.ts }
-                val keep = snapshot.take(100)
+            if (vlcVideoChannelKeys.size > 120) {
+                val trimmed = vlcVideoChannelKeys.take(100)
                 vlcVideoChannelKeys.clear()
-                for (p in keep) vlcVideoChannelKeys[p.first] = p.second
-                keep
-            } else {
-                snapshot
-            }
-            val encoded = HashSet<String>(capped.size)
-            for (p in capped) {
-                encoded.add("${p.first}|${p.second.mode}|${p.second.ts}")
+                vlcVideoChannelKeys.addAll(trimmed)
             }
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
-                .putStringSet(KEY_VLC_VIDEO, encoded)
+                .putStringSet(KEY_VLC_VIDEO, HashSet(vlcVideoChannelKeys))
                 .apply()
         } catch (_: Exception) {}
     }
@@ -565,7 +494,7 @@ class MainActivity : AppCompatActivity() {
                 add("--http-user-agent=$USER_AGENT")
                 add("--http-reconnect")
                 add("--avcodec-threads=0")
-                add("--deinterlace=${if (isLowRamAndroidDevice()) "-1" else "1"}")
+                add("--deinterlace=1")
                 add("--deinterlace-mode=${if (isLowRamAndroidDevice()) "blend" else "yadif"}")
             }
             val vlc = LibVLC(this, opts)
@@ -625,22 +554,17 @@ class MainActivity : AppCompatActivity() {
                     }
                     VlcMediaPlayer.Event.EncounteredError -> {
                         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+                        val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
+                        pendingVlcKey = null
+                        if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey)) {
+                            saveVlcVideoKeys()
+                        }
                         mainHandler.post {
-                            if (!isVlcActive || !isPlayingActive) return@post
-                            if (!vlcUsingSwDecoder && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty()) {
-                                vlcHwTriedInSession = true
-                                if (startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSw = true)) {
-                                    return@post
-                                }
+                            if (isVlcActive && isPlayingActive) {
+                                stopVlcInternal()
+                                val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC ERROR)")
+                                evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                             }
-                            val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
-                            pendingVlcKey = null
-                            if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
-                                saveVlcVideoKeys()
-                            }
-                            stopVlcInternal()
-                            val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC ERROR)")
-                            evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                         }
                     }
                     else -> {}
@@ -664,9 +588,9 @@ class MainActivity : AppCompatActivity() {
         val commitKey = pendingVlcKey
         if (commitKey != null && videoDecoderMode == "auto") {
             pendingVlcKey = null
-            val usedMode = if (vlcUsingSwDecoder) "sw" else "hw"
-            vlcVideoChannelKeys[commitKey] = VlcKeyEntry(usedMode, System.currentTimeMillis())
-            saveVlcVideoKeys()
+            if (vlcVideoChannelKeys.add(commitKey)) {
+                saveVlcVideoKeys()
+            }
         }
         vlcPlayer?.let {
             updateVlcFps(it)
@@ -689,7 +613,7 @@ class MainActivity : AppCompatActivity() {
         vlcVideoLayout.visibility = View.INVISIBLE
     }
 
-    private fun startVlcPlayback(url: String, referer: String?, notifyFallback: Boolean, forceSw: Boolean = false): Boolean {
+    private fun startVlcPlayback(url: String, referer: String?, notifyFallback: Boolean): Boolean {
         if (!isSafePublicHttpUrl(url)) return false
         val vp = ensureVlcInitialized() ?: return false
         val vlc = libVlc ?: return false
@@ -700,24 +624,10 @@ class MainActivity : AppCompatActivity() {
             exoPlayer?.stop()
             exoPlayer?.clearMediaItems()
         } catch (_: Exception) {}
-        val lowRam = isLowRamAndroidDevice()
-        val chKey = channelKeyFromUrl(url)
-        val cachedVlcMode = if (videoDecoderMode == "auto") getFreshVlcMode(chKey) else null
-        // On low-RAM budget TV boxes (e.g. H96Max H728 2GB), try VLC HW decode first unless "sw" was already proven for this channel;
-        // if HW fails or times out, vlcStartWatchdogRunnable / EncounteredError cascades automatically to SW + deinterlace (auto mode only).
-        val useSw = when {
-            forceSw -> true
-            videoDecoderMode == "sw" -> true
-            videoDecoderMode == "hw" -> false
-            cachedVlcMode == "sw" -> true
-            lowRam && !vlcHwTriedInSession -> false
-            else -> true
-        }
-        vlcUsingSwDecoder = useSw
         isVlcActive = true
         vlcFirstFrameRendered = false
         vlcIsBuffering = true
-        pendingVlcKey = chKey
+        pendingVlcKey = channelKeyFromUrl(url)
         cachedBufferSec = 0.0
         cachedPositionSec = 0.0
         cachedDurationSec = 0.0
@@ -733,15 +643,15 @@ class MainActivity : AppCompatActivity() {
             vp.attachViews(vlcVideoLayout, null, false, false)
             applyVlcScaleMode()
             val media = Media(vlc, Uri.parse(url))
-            media.setHWDecoderEnabled(!useSw, false)
+            media.setHWDecoderEnabled(false, false)
             media.addOption(":network-caching=$VLC_CACHE_MS")
             media.addOption(":live-caching=$VLC_CACHE_MS")
             media.addOption(":avcodec-threads=0")
-            media.addOption(":deinterlace=${if (useSw) "1" else "-1"}")
-            media.addOption(":deinterlace-mode=${if (lowRam) "blend" else "yadif"}")
+            media.addOption(":deinterlace=1")
+            media.addOption(":deinterlace-mode=${if (isLowRamAndroidDevice()) "blend" else "yadif"}")
             media.addOption(":http-user-agent=$USER_AGENT")
             media.addOption(":http-reconnect")
-            if (lowRam && useSw) {
+            if (isLowRamAndroidDevice()) {
                 media.addOption(":avcodec-fast")
             }
             val cleanRef = referer?.trim()?.takeIf { it.isNotEmpty() && isSafePublicHttpUrl(it) }
@@ -752,22 +662,13 @@ class MainActivity : AppCompatActivity() {
             media.release()
             vp.play()
         } catch (_: Exception) {
-            if (!useSw && videoDecoderMode == "auto") {
-                vlcHwTriedInSession = true
-                return startVlcPlayback(url, referer, notifyFallback, forceSw = true)
-            }
             stopVlcInternal()
             return false
         }
         if (notifyFallback) {
-            val kind = if (useSw) "vlc_sw" else "vlc_hw"
-            val lbl = if (useSw) "⚡ FFmpeg/VLC ძრავა ჩაირთო (1080i)" else "⚡ VLC HW ძრავა ჩაირთო"
-            val jsKind = JSONObject.quote(kind)
-            val jsLbl = JSONObject.quote(lbl)
-            evalJs("if(window.onAndroidPlayerSwFallback)onAndroidPlayerSwFallback($jsKind,$jsLbl);")
+            evalJs("if(window.onAndroidPlayerSwFallback)onAndroidPlayerSwFallback();if(window.showToast)showToast('⚡ FFmpeg/VLC ძრავა ჩაირთო (1080i)');")
         }
-        val watchdogMs = if (useSw) VLC_START_TIMEOUT_MS else VLC_HW_START_TIMEOUT_MS
-        mainHandler.postDelayed(vlcStartWatchdogRunnable, watchdogMs)
+        mainHandler.postDelayed(vlcStartWatchdogRunnable, VLC_START_TIMEOUT_MS)
         return true
     }
 
@@ -1868,7 +1769,6 @@ class MainActivity : AppCompatActivity() {
                 if (jsPaused) {
                     setNativeVideoLayerActive(true)
                 } else if ((sleptMs >= STANDBY_RECONNECT_MS || stoppedByLifecycle) && currentPlayUrl.isNotEmpty()) {
-                    vlcHwTriedInSession = false
                     startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = false)
                 } else {
                     setNativeVideoLayerActive(true)
@@ -2176,7 +2076,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun hasVlcKey(url: String): Boolean {
             return try {
-                hasFreshVlcKey(channelKeyFromUrl(url.trim()))
+                vlcVideoChannelKeys.contains(channelKeyFromUrl(url.trim()))
             } catch (_: Exception) {
                 false
             }
@@ -2200,7 +2100,6 @@ class MainActivity : AppCompatActivity() {
                 cachedIsVod = false
                 jsPaused = false
                 vlcTriedInSession = true
-                vlcHwTriedInSession = false
                 if (!startVlcPlayback(trimmed, cleanRef, notifyFallback = false)) {
                     val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
                     evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
@@ -2232,8 +2131,7 @@ class MainActivity : AppCompatActivity() {
                 tsSingleAudioConfirmed = false
                 tsNoPmtCount = 0
                 val chKey = channelKeyFromUrl(trimmed)
-                vlcHwTriedInSession = false
-                if (videoDecoderMode == "auto" && hasFreshVlcKey(chKey)) {
+                if (videoDecoderMode == "auto" && vlcVideoChannelKeys.contains(chKey)) {
                     vlcTriedInSession = true
                     if (startVlcPlayback(trimmed, cleanRef, notifyFallback = false)) {
                         return@runOnUiThread
@@ -2264,8 +2162,6 @@ class MainActivity : AppCompatActivity() {
                 hwTriedInSession = false
                 swTriedInSession = false
                 vlcTriedInSession = false
-                vlcHwTriedInSession = false
-                vlcUsingSwDecoder = false
                 pendingSwVideoKey = null
                 readyProbeStartPosMs = -1L
                 readyProbeElapsedMs = 0L
