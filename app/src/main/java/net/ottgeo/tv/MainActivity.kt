@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.media.AudioAttributes as SysAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -28,6 +29,7 @@ import android.provider.Settings
 import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -207,6 +209,16 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cachedDurationSec: Double = 0.0
     @Volatile private var cachedFps: Float = 0f
     @Volatile private var cachedAudioTracksJson: String = "[]"
+    @Volatile private var lastReportedBitrateBps: Int = 0
+    private var lastTelemetryRenderedFrames: Int = -1
+    private var lastTelemetryPosMs: Long = -1L
+    private var midStreamVideoFrozenTicks: Int = 0
+
+    private var pendingExoSurfaceCallback: SurfaceHolder.Callback? = null
+    private var pendingExoSurfaceTimeout: Runnable? = null
+    private var pendingVlcLayoutListener: View.OnLayoutChangeListener? = null
+    private var pendingVlcAttachFallback: Runnable? = null
+    private var pendingVlcVoutReadyRunnable: Runnable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hwFreezeCheckRunnable = Runnable {
@@ -249,14 +261,51 @@ class MainActivity : AppCompatActivity() {
             val p = exoPlayer
             if (isPlayingActive && !isVlcActive && p != null) {
                 try {
-                    val fwdMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)
+                    val curPosMs = p.currentPosition.coerceAtLeast(0L)
+                    val fwdMs = (p.bufferedPosition - curPosMs).coerceAtLeast(0L)
                     cachedBufferSec = fwdMs / 1000.0
-                    cachedPositionSec = p.currentPosition.coerceAtLeast(0L) / 1000.0
+                    cachedPositionSec = curPosMs / 1000.0
                     val durMs = p.duration
                     cachedDurationSec = if (durMs > 0L && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0
                     val vf = p.videoFormat
                     if (vf != null && vf.frameRate > 0f) {
                         cachedFps = vf.frameRate
+                    }
+                    val vBitrate = vf?.let { f ->
+                        when {
+                            f.bitrate > 0 -> f.bitrate
+                            f.averageBitrate > 0 -> f.averageBitrate
+                            f.peakBitrate > 0 -> f.peakBitrate
+                            else -> 0
+                        }
+                    } ?: 0
+                    val aBitrate = p.audioFormat?.let { if (it.bitrate > 0) it.bitrate else 0 } ?: 0
+                    val totalBps = vBitrate + aBitrate
+                    if (totalBps > 0 && kotlin.math.abs(totalBps - lastReportedBitrateBps) >= 64_000) {
+                        lastReportedBitrateBps = totalBps
+                        evalJs("if(window.onAndroidPlayerBitrate)onAndroidPlayerBitrate($totalBps);")
+                    }
+                    if (firstFrameRendered && !jsPaused && p.playbackState == Player.STATE_READY && p.playWhenReady) {
+                        val rendered = p.videoDecoderCounters?.renderedOutputBufferCount ?: -1
+                        if (rendered >= 0 && lastTelemetryRenderedFrames >= 0 && lastTelemetryPosMs >= 0L) {
+                            val posAdvanced = (curPosMs - lastTelemetryPosMs) >= 500L
+                            if (posAdvanced && rendered == lastTelemetryRenderedFrames) {
+                                midStreamVideoFrozenTicks++
+                                if (midStreamVideoFrozenTicks >= 6) {
+                                    midStreamVideoFrozenTicks = 0
+                                    handleMidStreamVideoFreeze()
+                                    return
+                                }
+                            } else {
+                                midStreamVideoFrozenTicks = 0
+                            }
+                        }
+                        if (rendered >= 0) lastTelemetryRenderedFrames = rendered
+                        lastTelemetryPosMs = curPosMs
+                    } else {
+                        midStreamVideoFrozenTicks = 0
+                        lastTelemetryRenderedFrames = -1
+                        lastTelemetryPosMs = -1L
                     }
                 } catch (_: Exception) {}
                 mainHandler.postDelayed(this, 1000L)
@@ -597,7 +646,7 @@ class MainActivity : AppCompatActivity() {
 
         hlsMediaSourceFactory = HlsMediaSource.Factory(hlsHttpFactory)
             .setExtractorFactory(hlsExtractorFactory)
-            .setAllowChunklessPreparation(true)
+            .setAllowChunklessPreparation(false)
             .setLoadErrorHandlingPolicy(errorPolicy)
 
         defaultMediaSourceFactory = DefaultMediaSourceFactory(rawHttpFactory, tsExtractorsFactory)
@@ -682,41 +731,108 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelPendingSurfaceCallbacks() {
+        pendingExoSurfaceTimeout?.let { mainHandler.removeCallbacks(it) }
+        pendingExoSurfaceTimeout = null
+        pendingExoSurfaceCallback?.let {
+            try { exoSurfaceView.holder.removeCallback(it) } catch (_: Exception) {}
+        }
+        pendingExoSurfaceCallback = null
+    }
+
+    private fun cancelPendingVlcLayoutWait() {
+        pendingVlcAttachFallback?.let { mainHandler.removeCallbacks(it) }
+        pendingVlcAttachFallback = null
+        pendingVlcVoutReadyRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingVlcVoutReadyRunnable = null
+        pendingVlcLayoutListener?.let {
+            try { vlcVideoLayout.removeOnLayoutChangeListener(it) } catch (_: Exception) {}
+        }
+        pendingVlcLayoutListener = null
+    }
+
+    private fun stopExoOnFatalError() {
+        cancelPendingSurfaceCallbacks()
+        mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+        mainHandler.removeCallbacks(telemetryTicker)
+        activePreparedSeq = -1
+        hwFreezeCheckSeq = -1
+        isPlayingActive = false
+        firstFrameRendered = false
+        midStreamVideoFrozenTicks = 0
+        lastTelemetryRenderedFrames = -1
+        lastTelemetryPosMs = -1L
+        try {
+            exoPlayer?.stop()
+            exoPlayer?.clearMediaItems()
+            exoPlayer?.clearVideoSurfaceView(exoSurfaceView)
+        } catch (_: Exception) {}
+        setNativeVideoLayerActive(false)
+    }
+
+    private fun handleMidStreamVideoFreeze() {
+        if (!isPlayingActive || isVlcActive || jsPaused || currentPlayUrl.isEmpty()) return
+        val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
+        if (videoDecoderMode == "auto") {
+            if (!playerUsesSoftwareVideo && !swTriedInSession && !isLowRamAndroidDevice()) {
+                switchToSoftwareAndReplay()
+                return
+            }
+            if (!vlcTriedInSession) {
+                vlcTriedInSession = true
+                if (startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true, seekToMs = seekMs)) {
+                    return
+                }
+            }
+        }
+        stopExoOnFatalError()
+        val msg = JSONObject.quote("ვიდეო გამოსახულება გაიყინა (Exo VIDEO_FROZEN)")
+        evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+    }
+
     /**
-     * Dynamically toggles WebView compositing + transparent root ONLY while native video surface is active:
-     * - Legacy Android (< API 29) & <= 1080p: uses LAYER_TYPE_SOFTWARE for guaranteed transparent SurfaceView hole-punch.
-     * - Android 10+ (API 29+) or 4K viewports: keeps GPU LAYER_TYPE_NONE to avoid 33-66 MB software bitmaps & OSD lag.
-     * - Uses View.GONE for inactive surfaces so SurfaceFlinger frees unused compositor layers.
+     * Dynamically toggles WebView compositing + transparent window/root ONLY while native video surface is active:
+     * - <= 1080p (all Android 5-14+ TV boxes/phones): uses LAYER_TYPE_SOFTWARE + transparent window so Chromium
+     *   never leaves an opaque black compositor backing store over SurfaceView.
+     * - True 4K (> 1920x1080): keeps GPU LAYER_TYPE_NONE + transparent window to prevent 33-66 MB bitmap OOM.
+     * - Inactive surface is immediately set to View.GONE to prevent SurfaceFlinger dual-SurfaceView Z-order occlusion.
      */
     private fun setNativeVideoLayerActive(active: Boolean) {
         if (active) {
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             rootContainer.setBackgroundColor(Color.TRANSPARENT)
             if (isVlcActive) {
+                try { exoPlayer?.clearVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
                 exoSurfaceView.visibility = View.GONE
                 videoAspectFrame.visibility = View.GONE
                 vlcVideoLayout.visibility = View.VISIBLE
             } else {
                 vlcVideoLayout.visibility = View.GONE
+                exoSurfaceView.setZOrderMediaOverlay(false)
                 videoAspectFrame.visibility = View.VISIBLE
                 exoSurfaceView.visibility = View.VISIBLE
             }
             webView.setBackgroundColor(Color.TRANSPARENT)
             val pixels = rootContainer.width.toLong() * rootContainer.height.toLong()
-            val needSoftwareLayer = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
-                (pixels <= 0L || pixels <= 1920L * 1080L)
+            val needSoftwareLayer = (pixels <= 0L || pixels <= 1920L * 1080L)
             val targetLayer = if (needSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE
             if (webView.layerType != targetLayer) {
                 webView.setLayerType(targetLayer, null)
             }
+            webView.invalidate()
+            rootContainer.invalidate()
         } else {
             vlcVideoLayout.visibility = View.GONE
+            try { exoPlayer?.clearVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
             exoSurfaceView.visibility = View.GONE
             videoAspectFrame.visibility = View.GONE
+            window.setBackgroundDrawable(ColorDrawable(Color.parseColor("#050912")))
             rootContainer.setBackgroundColor(Color.parseColor("#050912"))
             if (webView.layerType != View.LAYER_TYPE_NONE) {
                 webView.setLayerType(View.LAYER_TYPE_NONE, null)
             }
             webView.setBackgroundColor(Color.TRANSPARENT)
+            webView.invalidate()
         }
     }
 
@@ -876,10 +992,21 @@ class MainActivity : AppCompatActivity() {
                             val w = vt?.width ?: 0
                             val h = vt?.height ?: 0
                             updateVlcFps(vp)
-                            if (w > 0 && h > 0) {
-                                mainHandler.post {
-                                    if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                            mainHandler.post {
+                                if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                                if (w > 0 && h > 0) {
                                     commitVlcVideoReady(evSeq, w, h)
+                                } else if (!vlcFirstFrameRendered) {
+                                    // LibVLC HW MediaCodec / MPEG-TS often fires Vout before currentVideoTrack populates dims:
+                                    // wait 250ms then commit ready without fake dims so #channel-loader never blocks live video
+                                    pendingVlcVoutReadyRunnable?.let { mainHandler.removeCallbacks(it) }
+                                    val r = Runnable {
+                                        if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered) return@Runnable
+                                        val vt2 = try { vlcPlayer?.currentVideoTrack } catch (_: Exception) { null }
+                                        commitVlcVideoReady(evSeq, vt2?.width ?: 0, vt2?.height ?: 0)
+                                    }
+                                    pendingVlcVoutReadyRunnable = r
+                                    mainHandler.postDelayed(r, 250L)
                                 }
                             }
                         }
@@ -943,8 +1070,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun commitVlcVideoReady(seq: Int, w: Int, h: Int) {
         if (seq != currentPlaySeq || seq != vlcPlayingSeq || !isVlcActive || !isPlayingActive) return
-        if (vlcFirstFrameRendered && w > 0 && h > 0) {
-            evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+        pendingVlcVoutReadyRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingVlcVoutReadyRunnable = null
+        if (vlcFirstFrameRendered) {
+            if (w > 0 && h > 0) {
+                evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+            }
             return
         }
         vlcFirstFrameRendered = true
@@ -956,7 +1087,11 @@ class MainActivity : AppCompatActivity() {
             saveVlcVideoKeys()
         }
         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-        evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+        if (w > 0 && h > 0) {
+            evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+        } else {
+            evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady();")
+        }
     }
 
     private fun releaseVlcInstanceAsync() {
@@ -983,6 +1118,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopVlcInternal(releaseInstance: Boolean = false) {
+        cancelPendingVlcLayoutWait()
         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
         mainHandler.removeCallbacks(vlcIdleReleaseRunnable)
         isVlcActive = false
@@ -1015,6 +1151,8 @@ class MainActivity : AppCompatActivity() {
         seekToMs: Long = C.TIME_UNSET
     ): Boolean {
         if (!isSafePublicHttpUrl(url)) return false
+        cancelPendingSurfaceCallbacks()
+        cancelPendingVlcLayoutWait()
         mainHandler.removeCallbacks(vlcIdleReleaseRunnable)
         val vp = ensureVlcInitialized() ?: return false
         val vlc = libVlc ?: return false
@@ -1024,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
         try {
             exoPlayer?.stop()
             exoPlayer?.clearMediaItems()
+            exoPlayer?.clearVideoSurfaceView(exoSurfaceView)
         } catch (_: Exception) {}
 
         val playSeq = currentPlaySeq
@@ -1049,61 +1188,97 @@ class MainActivity : AppCompatActivity() {
             val lp = videoAspectFrame.layoutParams as FrameLayout.LayoutParams
             vlcVideoLayout.layoutParams = FrameLayout.LayoutParams(lp)
             vlcVideoLayout.requestLayout()
-        }
-
-        try {
-            try { vp.detachViews() } catch (_: Exception) {}
-            vp.attachViews(vlcVideoLayout, null, false, false)
-            applyVlcScaleMode()
-        } catch (_: Exception) {
-            stopVlcInternal()
-            return false
+        } else {
+            val lp = vlcVideoLayout.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT || lp.height != ViewGroup.LayoutParams.MATCH_PARENT || lp.leftMargin != 0 || lp.topMargin != 0) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                lp.leftMargin = 0
+                lp.topMargin = 0
+                lp.gravity = Gravity.CENTER
+                vlcVideoLayout.layoutParams = lp
+                vlcVideoLayout.requestLayout()
+            }
         }
 
         val cleanRef = sanitizeHttpHeaderValue(referer)?.takeIf { isSafePublicHttpUrl(it) }
         val useSw = vlcUsedSoftwareDecode
         val lowRam = isLowRamAndroidDevice()
-        submitVlcTask {
-            if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
+
+        var launched = false
+        fun attachAndLaunchVlc() {
+            if (launched) return
+            if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return
+            launched = true
+            cancelPendingVlcLayoutWait()
             try {
-                val parsedUri = Uri.parse(url)
-                val host = parsedUri.host ?: throw UnknownHostException("Missing host")
-                safePublicDns.lookup(host)
-                try { vp.stop() } catch (_: Exception) {}
-                if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
-                val media = Media(vlc, parsedUri)
-                media.setHWDecoderEnabled(!useSw, false)
-                media.addOption(":network-caching=$VLC_CACHE_MS")
-                media.addOption(":live-caching=$VLC_CACHE_MS")
-                media.addOption(":avcodec-threads=0")
-                media.addOption(":http-user-agent=$USER_AGENT")
-                media.addOption(":http-reconnect")
-                if (useSw) {
-                    media.addOption(":deinterlace=1")
-                    media.addOption(":deinterlace-mode=${if (lowRam) "blend" else "yadif"}")
-                    if (lowRam) {
-                        media.addOption(":avcodec-fast")
-                    }
-                }
-                if (seekToMs > 0L) {
-                    media.addOption(":start-time=${seekToMs / 1000L}")
-                }
-                if (cleanRef != null) {
-                    media.addOption(":http-referrer=$cleanRef")
-                }
-                vlcPlayingSeq = playSeq
-                vp.media = media
-                media.release()
-                vp.play()
+                try { vp.detachViews() } catch (_: Exception) {}
+                vp.attachViews(vlcVideoLayout, null, false, false)
+                applyVlcScaleMode()
             } catch (_: Exception) {
-                mainHandler.post {
-                    if (playSeq == currentPlaySeq && isVlcActive && isPlayingActive) {
-                        stopVlcInternal()
-                        val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
-                        evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                stopVlcInternal()
+                val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC SURFACE)")
+                evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                return
+            }
+            submitVlcTask {
+                if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
+                try {
+                    val parsedUri = Uri.parse(url)
+                    val host = parsedUri.host ?: throw UnknownHostException("Missing host")
+                    safePublicDns.lookup(host)
+                    try { vp.stop() } catch (_: Exception) {}
+                    if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
+                    val media = Media(vlc, parsedUri)
+                    media.setHWDecoderEnabled(!useSw, false)
+                    media.addOption(":network-caching=$VLC_CACHE_MS")
+                    media.addOption(":live-caching=$VLC_CACHE_MS")
+                    media.addOption(":avcodec-threads=0")
+                    media.addOption(":http-user-agent=$USER_AGENT")
+                    media.addOption(":http-reconnect")
+                    if (useSw) {
+                        media.addOption(":deinterlace=1")
+                        media.addOption(":deinterlace-mode=${if (lowRam) "blend" else "yadif"}")
+                        if (lowRam) {
+                            media.addOption(":avcodec-fast")
+                        }
+                    }
+                    if (seekToMs > 0L) {
+                        media.addOption(":start-time=${seekToMs / 1000L}")
+                    }
+                    if (cleanRef != null) {
+                        media.addOption(":http-referrer=$cleanRef")
+                    }
+                    vlcPlayingSeq = playSeq
+                    vp.media = media
+                    media.release()
+                    vp.play()
+                } catch (_: Exception) {
+                    mainHandler.post {
+                        if (playSeq == currentPlaySeq && isVlcActive && isPlayingActive) {
+                            stopVlcInternal()
+                            val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
+                            evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                        }
                     }
                 }
             }
+        }
+
+        // Wait until VLCVideoLayout completes layout with non-zero dimensions before attaching SurfaceView & starting vout
+        if (vlcVideoLayout.width > 0 && vlcVideoLayout.height > 0 && vlcVideoLayout.isLaidOut) {
+            vlcVideoLayout.post { attachAndLaunchVlc() }
+        } else {
+            val layoutListener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.post { attachAndLaunchVlc() }
+                }
+            }
+            pendingVlcLayoutListener = layoutListener
+            vlcVideoLayout.addOnLayoutChangeListener(layoutListener)
+            val fallback = Runnable { attachAndLaunchVlc() }
+            pendingVlcAttachFallback = fallback
+            mainHandler.postDelayed(fallback, 350L)
         }
 
         if (notifyFallback) {
@@ -1225,7 +1400,11 @@ class MainActivity : AppCompatActivity() {
                 val h = if (vs.height > 0) vs.height else 0
 
                 evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-                evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+                if (w > 0 && h > 0) {
+                    evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady($w,$h);")
+                } else {
+                    evalJs("if(window.onAndroidPlayerReady)onAndroidPlayerReady();")
+                }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1331,6 +1510,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     "სტრიმი მიუწვდომელია (Exo ${error.errorCodeName})"
                 }
+                stopExoOnFatalError()
                 val msg = JSONObject.quote(label)
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
             }
@@ -1708,6 +1888,7 @@ class MainActivity : AppCompatActivity() {
             // On low-RAM Android TV boxes, CPU software decoding cannot handle FHD 1080i MBAFF smoothly:
             // emit NO_VIDEO immediately for fast mirror failover instead of wasting 10s in SW/VLC CPU decode
             if (isFhdOrAbove && lowRam) {
+                stopExoOnFatalError()
                 val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (Exo NO_VIDEO)")
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                 return
@@ -1734,6 +1915,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
+        stopExoOnFatalError()
         val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (Exo NO_VIDEO)")
         evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
     }
@@ -1830,6 +2012,7 @@ class MainActivity : AppCompatActivity() {
         referer: String? = currentPlayReferer,
         seekToMs: Long = C.TIME_UNSET
     ) {
+        cancelPendingSurfaceCallbacks()
         if (isVlcActive) stopVlcInternal()
         if (exoPlayer == null || playerUsesSoftwareVideo != preferSoftwareVideo) {
             buildExoPlayer(preferSoftwareVideo)
@@ -1842,6 +2025,10 @@ class MainActivity : AppCompatActivity() {
         needsReprepareOnResume = false
         cachedBufferSec = 0.0
         cachedFps = 0f
+        lastReportedBitrateBps = 0
+        lastTelemetryRenderedFrames = -1
+        lastTelemetryPosMs = -1L
+        midStreamVideoFrozenTicks = 0
         cachedAudioTracksJson = "[]"
 
         val uri = Uri.parse(url)
@@ -1866,7 +2053,7 @@ class MainActivity : AppCompatActivity() {
                     .setDefaultRequestProperties(reqProps)
                 HlsMediaSource.Factory(hlsHttp)
                     .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, false))
-                    .setAllowChunklessPreparation(true)
+                    .setAllowChunklessPreparation(false)
                     .setLoadErrorHandlingPolicy(errorPolicy)
                     .createMediaSource(mediaItem)
             } else {
@@ -1892,22 +2079,55 @@ class MainActivity : AppCompatActivity() {
         } else {
             cleanParams.setPreferredAudioLanguage(null)
         }
+        val prepareSeq = currentPlaySeq
         stoppedByLifecycle = false
-        activePreparedSeq = currentPlaySeq
+        activePreparedSeq = prepareSeq
         hwFreezeCheckSeq = -1
         readyProbeStartPosMs = -1L
         readyProbeStartWallMs = 0L
         player.trackSelectionParameters = cleanParams.build()
-        player.setMediaSource(mediaSource)
-        if (seekToMs > 0L) {
-            player.seekTo(seekToMs)
-        }
-        player.prepare()
-        player.playWhenReady = true
 
-        mainHandler.removeCallbacks(hwFreezeCheckRunnable)
-        mainHandler.removeCallbacks(telemetryTicker)
-        mainHandler.postDelayed(telemetryTicker, 1000L)
+        var started = false
+        fun bindSurfaceAndPrepare() {
+            if (started) return
+            if (prepareSeq != currentPlaySeq || !isPlayingActive || isVlcActive || exoPlayer !== player) return
+            started = true
+            cancelPendingSurfaceCallbacks()
+            try {
+                player.setVideoSurfaceView(exoSurfaceView)
+                player.setMediaSource(mediaSource)
+                if (seekToMs > 0L) {
+                    player.seekTo(seekToMs)
+                }
+                player.prepare()
+                player.playWhenReady = true
+            } catch (_: Exception) {}
+            mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+            mainHandler.removeCallbacks(telemetryTicker)
+            mainHandler.postDelayed(telemetryTicker, 1000L)
+        }
+
+        // Wait for valid Surface before calling MediaCodec prepare() to prevent PlaceholderSurface black-screen bugs
+        val holder = exoSurfaceView.holder
+        val surfValid = try { holder.surface != null && holder.surface.isValid } catch (_: Exception) { false }
+        if (surfValid && exoSurfaceView.width > 0 && exoSurfaceView.height > 0) {
+            bindSurfaceAndPrepare()
+        } else {
+            val cb = object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) {
+                    bindSurfaceAndPrepare()
+                }
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    if (width > 0 && height > 0) bindSurfaceAndPrepare()
+                }
+                override fun surfaceDestroyed(h: SurfaceHolder) {}
+            }
+            pendingExoSurfaceCallback = cb
+            holder.addCallback(cb)
+            val fallback = Runnable { bindSurfaceAndPrepare() }
+            pendingExoSurfaceTimeout = fallback
+            mainHandler.postDelayed(fallback, 400L)
+        }
     }
 
     private fun resolveAppVersion(): String {
@@ -1989,6 +2209,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopPlaybackForRecovery() {
+        cancelPendingSurfaceCallbacks()
         currentPlaySeq++
         activePreparedSeq = -1
         hwFreezeCheckSeq = -1
@@ -2300,6 +2521,8 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         if (!inPip) {
+            cancelPendingSurfaceCallbacks()
+            cancelPendingVlcLayoutWait()
             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
             mainHandler.removeCallbacks(telemetryTicker)
             mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
@@ -2483,6 +2706,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelPendingSurfaceCallbacks()
+        cancelPendingVlcLayoutWait()
         mainHandler.removeCallbacks(bootTimeoutRunnable)
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
         mainHandler.removeCallbacks(telemetryTicker)
@@ -2854,6 +3079,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun stop() {
             runOnUiThread {
+                cancelPendingSurfaceCallbacks()
                 currentPlaySeq++
                 activePreparedSeq = -1
                 hwFreezeCheckSeq = -1
@@ -2989,6 +3215,25 @@ class MainActivity : AppCompatActivity() {
                 }
                 videoAspectFrame.resizeMode = currentResizeMode
                 if (isVlcActive) applyVlcScaleMode()
+            }
+        }
+
+        @JavascriptInterface
+        fun setPlaybackSpeed(speed: Float) {
+            if (!speed.isFinite()) return
+            val s = speed.coerceIn(0.25f, 3.0f)
+            runOnUiThread {
+                if (isVlcActive) {
+                    val vp = vlcPlayer ?: return@runOnUiThread
+                    val seq = vlcPlayingSeq
+                    submitVlcTask {
+                        if (seq == vlcPlayingSeq && isVlcActive) {
+                            try { vp.rate = s } catch (_: Exception) {}
+                        }
+                    }
+                } else {
+                    try { exoPlayer?.setPlaybackSpeed(s) } catch (_: Exception) {}
+                }
             }
         }
 

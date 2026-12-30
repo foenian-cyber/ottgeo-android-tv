@@ -11,14 +11,14 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_gravity="center"
-        android:visibility="invisible"
+        android:visibility="gone"
         app:resize_mode="fit">
 
         <SurfaceView
             android:id="@+id/exo_surface_view"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:visibility="invisible" />
+            android:visibility="gone" />
     </androidx.media3.ui.AspectRatioFrameLayout>
 
     <org.videolan.libvlc.util.VLCVideoLayout
@@ -26,7 +26,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_gravity="center"
-        android:visibility="invisible" />
+        android:visibility="gone" />
 
     <WebView
         android:id="@+id/web_view"
