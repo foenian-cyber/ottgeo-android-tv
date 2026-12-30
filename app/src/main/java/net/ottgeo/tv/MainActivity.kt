@@ -106,8 +106,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
@@ -150,23 +148,18 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var vlcPlayStartTimeMs: Long = -1L
     @Volatile private var vlcSawVout: Boolean = false
     @Volatile private var pendingVlcKey: String? = null
-    @Volatile private var vlcViewsAttached: Boolean = false
-    @Volatile private var vlcAttachGen: Int = 0
-    @Volatile private var vlcRebufferBoostMs: Int = 0
-    private val vlcInitLock = Any()
 
     private val vlcVideoChannelKeys = ConcurrentHashMap<String, Long>()
     private val swVideoChannelKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private var okHttpClient: OkHttpClient? = null
     private var hlsOkHttpClient: OkHttpClient? = null
-    private var otaOkHttpClient: OkHttpClient? = null
     @Volatile private var tsMuxedTracks: List<TsMuxedAudioTrack> = emptyList()
     @Volatile private var tsActiveAudioIdx: Int = 0
     @Volatile private var tsManualAudioSelected: Boolean = false
     @Volatile private var tsSegmentInspected: Boolean = false
     @Volatile private var tsSingleAudioConfirmed: Boolean = false
-    private val tsNoPmtCount = AtomicInteger(0)
+    @Volatile private var tsNoPmtCount: Int = 0
     @Volatile private var jsPaused: Boolean = false
     @Volatile private var needsReprepareOnResume: Boolean = false
     @Volatile private var resumePositionMs: Long = C.TIME_UNSET
@@ -181,7 +174,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var hwTriedInSession: Boolean = false
     @Volatile private var swTriedInSession: Boolean = false
     @Volatile private var pendingSwVideoKey: String? = null
-    private val isApkDownloading = AtomicBoolean(false)
+    @Volatile private var isApkDownloading: Boolean = false
     @Volatile private var pendingInstallApk: File? = null
 
     private var vlcAudioFocusRequest: Any? = null
@@ -211,7 +204,7 @@ class MainActivity : AppCompatActivity() {
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
     @Volatile private var preferredAudioLang: String = "rus"
     @Volatile private var lastAspectRatio: Float = 0f
-    @Volatile private var videoDecoderMode: String = "sw"
+    @Volatile private var videoDecoderMode: String = "auto"
 
     @Volatile private var cachedBufferSec: Double = 0.0
     @Volatile private var cachedPositionSec: Double = 0.0
@@ -228,7 +221,6 @@ class MainActivity : AppCompatActivity() {
     private var pendingVlcLayoutListener: View.OnLayoutChangeListener? = null
     private var pendingVlcAttachFallback: Runnable? = null
     private var pendingVlcVoutReadyRunnable: Runnable? = null
-    private var pendingHideOverlaysRunnable: Runnable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hwFreezeCheckRunnable = Runnable {
@@ -295,7 +287,7 @@ class MainActivity : AppCompatActivity() {
                         lastReportedBitrateBps = totalBps
                         evalJs("if(window.onAndroidPlayerBitrate)onAndroidPlayerBitrate($totalBps);")
                     }
-                    if (firstFrameRendered && !jsPaused && p.playbackState == Player.STATE_READY && p.playWhenReady && p.videoFormat != null) {
+                    if (firstFrameRendered && !jsPaused && p.playbackState == Player.STATE_READY && p.playWhenReady) {
                         val rendered = p.videoDecoderCounters?.renderedOutputBufferCount ?: -1
                         if (rendered >= 0 && lastTelemetryRenderedFrames >= 0 && lastTelemetryPosMs >= 0L) {
                             val posAdvanced = (curPosMs - lastTelemetryPosMs) >= 500L
@@ -326,38 +318,23 @@ class MainActivity : AppCompatActivity() {
     private val vlcAudioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         if (!isVlcActive || !isPlayingActive) return@OnAudioFocusChangeListener
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                val vp = vlcPlayer
-                val seq = activeVlcSeq
-                abandonVlcAudioFocus()
-                if (vp != null && seq > 0) {
-                    submitVlcTask {
-                        if (seq == activeVlcSeq && isVlcActive) {
-                            try { vp.pause() } catch (_: Exception) {}
-                        }
-                    }
-                }
-            }
+            AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 val vp = vlcPlayer ?: return@OnAudioFocusChangeListener
-                val seq = activeVlcSeq
-                if (seq > 0) {
-                    submitVlcTask {
-                        if (seq == activeVlcSeq && isVlcActive) {
-                            try { vp.pause() } catch (_: Exception) {}
-                        }
+                val seq = vlcPlayingSeq
+                submitVlcTask {
+                    if (seq == vlcPlayingSeq && isVlcActive) {
+                        try { vp.pause() } catch (_: Exception) {}
                     }
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 if (!jsPaused) {
                     val vp = vlcPlayer ?: return@OnAudioFocusChangeListener
-                    val seq = activeVlcSeq
-                    if (seq > 0) {
-                        submitVlcTask {
-                            if (seq == activeVlcSeq && isVlcActive && !jsPaused) {
-                                try { vp.play() } catch (_: Exception) {}
-                            }
+                    val seq = vlcPlayingSeq
+                    submitVlcTask {
+                        if (seq == vlcPlayingSeq && isVlcActive && !jsPaused) {
+                            try { vp.play() } catch (_: Exception) {}
                         }
                     }
                 }
@@ -369,12 +346,10 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && isVlcActive && isPlayingActive) {
                 val vp = vlcPlayer ?: return
-                val seq = activeVlcSeq
-                if (seq > 0) {
-                    submitVlcTask {
-                        if (seq == activeVlcSeq && isVlcActive) {
-                            try { vp.pause() } catch (_: Exception) {}
-                        }
+                val seq = vlcPlayingSeq
+                submitVlcTask {
+                    if (seq == vlcPlayingSeq && isVlcActive) {
+                        try { vp.pause() } catch (_: Exception) {}
                     }
                 }
             }
@@ -398,15 +373,13 @@ class MainActivity : AppCompatActivity() {
         private const val BOOT_TIMEOUT_MS = 15_000L
         private const val STANDBY_RECONNECT_MS = 10_000L
         private const val VIDEO_HANG_POLL_MS = 500L
-        private const val VIDEO_HANG_AUDIO_ADV_MS = 3500L
-        private const val VIDEO_HANG_HW_MAX_MS = 7500L
+        private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
+        private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val VLC_CACHE_MS = 3200
-        private const val VLC_LOW_RAM_CACHE_MS = 2600
-        private const val VLC_VOD_CACHE_MS = 4500
-        private const val VLC_START_TIMEOUT_MS = 11_000L
+        private const val VLC_CACHE_MS = 1800
+        private const val VLC_START_TIMEOUT_MS = 7_500L
         private const val VLC_KEY_TTL_MS = 6L * 60L * 60L * 1000L
-        private const val VLC_IDLE_RELEASE_MS = 180_000L
+        private const val VLC_IDLE_RELEASE_MS = 30_000L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -475,8 +448,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            val savedMode = prefs.getString(KEY_DEC_MODE, "sw") ?: "sw"
-            videoDecoderMode = if (savedMode == "hw") "hw" else "sw"
+            val savedMode = prefs.getString(KEY_DEC_MODE, "auto") ?: "auto"
+            videoDecoderMode = if (savedMode == "hw" || savedMode == "sw") savedMode else "auto"
         } catch (_: Exception) {}
     }
 
@@ -543,8 +516,6 @@ class MainActivity : AppCompatActivity() {
             val b1 = bytes[1].toInt() and 0xFF
             if ((b0 and 0xFE) == 0xFC) return true // fc00::/7 ULA
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10 link-local
-            if (b0 == 0x00 && b1 == 0x64 && (bytes[2].toInt() and 0xFF) == 0xFF && (bytes[3].toInt() and 0xFF) == 0x9B) return true // NAT64 64:ff9b::/96
-            if (b0 == 0x20 && b1 == 0x02) return true // 6to4 2002::/16
             var isV4Mapped = true
             for (i in 0..9) {
                 if (bytes[i].toInt() != 0) {
@@ -616,13 +587,13 @@ class MainActivity : AppCompatActivity() {
         btnRetry.setOnClickListener { loadPortal() }
         btnExit.setOnClickListener { performCleanExit() }
 
-        val sharedPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+        val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
         okHttpClient = OkHttpClient.Builder()
             .connectionPool(sharedPool)
             .dns(safePublicDns)
             .addNetworkInterceptor(createSafeRedirectInterceptor())
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(14, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -632,16 +603,10 @@ class MainActivity : AppCompatActivity() {
             .addInterceptor(createTsAudioPidInterceptor())
             .build()
 
-        otaOkHttpClient = okHttpClient!!.newBuilder()
-            .followSslRedirects(false)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .build()
-
         initMediaSourceFactories()
         loadSwVideoKeys()
+        buildExoPlayer(preferSoftwareVideo = false)
         initWebView()
-        submitVlcTask { ensureVlcInitialized() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -680,7 +645,7 @@ class MainActivity : AppCompatActivity() {
 
         val hlsExtractorFactory = DefaultHlsExtractorFactory(tsFlags, false)
         val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
-        val errorPolicy = DefaultLoadErrorHandlingPolicy(2)
+        val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
 
         hlsMediaSourceFactory = HlsMediaSource.Factory(hlsHttpFactory)
             .setExtractorFactory(hlsExtractorFactory)
@@ -743,7 +708,6 @@ class MainActivity : AppCompatActivity() {
             applySystemPipFullscreenBounds()
         } else {
             webView.visibility = View.VISIBLE
-            hideSystemBars()
             setNativeVideoLayerActive(isPlayingActive)
             isPipMode = pipModeBeforeSystemPip
             val rect = lastPipRect
@@ -977,169 +941,151 @@ class MainActivity : AppCompatActivity() {
 
     private fun ensureVlcInitialized(): VlcMediaPlayer? {
         vlcPlayer?.let { return it }
-        synchronized(vlcInitLock) {
-            vlcPlayer?.let { return it }
-            return try {
-                val opts = ArrayList<String>().apply {
-                    add("--network-caching=$VLC_CACHE_MS")
-                    add("--live-caching=$VLC_CACHE_MS")
-                    add("--file-caching=$VLC_VOD_CACHE_MS")
-                    add("--no-stats")
-                    add("--no-osd")
-                    add("--no-snapshot-preview")
-                    add("--http-user-agent=$USER_AGENT")
-                    add("--http-reconnect")
-                    add("--http-continuous")
-                    add("--clock-jitter=0")
-                    add("--clock-synchro=0")
-                    add("--drop-late-frames")
-                    add("--skip-frames")
-                    add("--avcodec-threads=0")
+        return try {
+            val opts = ArrayList<String>().apply {
+                add("--network-caching=$VLC_CACHE_MS")
+                add("--live-caching=$VLC_CACHE_MS")
+                add("--file-caching=2000")
+                add("--no-stats")
+                add("--no-osd")
+                add("--no-snapshot-preview")
+                add("--http-user-agent=$USER_AGENT")
+                add("--http-reconnect")
+                add("--avcodec-threads=0")
+            }
+            val vlc = LibVLC(applicationContext, opts)
+            val vp = VlcMediaPlayer(vlc)
+            vp.setEventListener { ev ->
+                val evSeq = vlcPlayingSeq
+                if (evSeq < 0 || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) {
+                    return@setEventListener
                 }
-                val vlc = LibVLC(applicationContext, opts)
-                val vp = VlcMediaPlayer(vlc)
-                vp.setEventListener { ev ->
-                    val evSeq = vlcPlayingSeq
-                    if (evSeq <= 0 || evSeq != currentPlaySeq || evSeq != activeVlcSeq || !isVlcActive || !isPlayingActive) {
-                        return@setEventListener
-                    }
-                    when (ev.type) {
-                        VlcMediaPlayer.Event.Buffering -> {
-                            val pct = ev.buffering.coerceIn(0f, 100f)
-                            val effCap = ((if (cachedIsVod) VLC_VOD_CACHE_MS else VLC_CACHE_MS) + vlcRebufferBoostMs).coerceAtMost(6000)
-                            cachedBufferSec = (pct / 100.0) * (effCap / 1000.0)
-                            val isBuf = pct < 100f
-                            if (vlcFirstFrameRendered && isBuf && !cachedIsVod && vlcRebufferBoostMs < 1500) {
-                                vlcRebufferBoostMs = (vlcRebufferBoostMs + 500).coerceAtMost(1500)
-                            }
-                            mainHandler.post {
-                                if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                if (isBuf != vlcIsBuffering || !vlcFirstFrameRendered) {
-                                    vlcIsBuffering = isBuf
-                                    evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering($isBuf);")
-                                }
+                when (ev.type) {
+                    VlcMediaPlayer.Event.Buffering -> {
+                        val pct = ev.buffering.coerceIn(0f, 100f)
+                        cachedBufferSec = (pct / 100.0) * (VLC_CACHE_MS / 1000.0)
+                        val isBuf = pct < 100f
+                        mainHandler.post {
+                            if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                            if (isBuf != vlcIsBuffering || !vlcFirstFrameRendered) {
+                                vlcIsBuffering = isBuf
+                                evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering($isBuf);")
                             }
                         }
-                        VlcMediaPlayer.Event.Playing -> {
+                    }
+                    VlcMediaPlayer.Event.Playing -> {
+                        val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
+                        val w = vt?.width ?: 0
+                        val h = vt?.height ?: 0
+                        updateVlcFps(vp)
+                        refreshCachedVlcAudioTracks(vp)
+                        mainHandler.post {
+                            if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                            vlcIsBuffering = false
+                            if (cachedBufferSec <= 0.0) cachedBufferSec = VLC_CACHE_MS / 1000.0
+                            evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                            if (w > 0 && h > 0) {
+                                commitVlcVideoReady(evSeq, w, h)
+                            }
+                        }
+                    }
+                    VlcMediaPlayer.Event.Vout -> {
+                        if (ev.voutCount > 0) {
+                            vlcSawVout = true
                             val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
                             val w = vt?.width ?: 0
                             val h = vt?.height ?: 0
                             updateVlcFps(vp)
-                            refreshCachedVlcAudioTracks(vp)
                             mainHandler.post {
-                                if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                vlcIsBuffering = false
-                                if (cachedBufferSec <= 0.0) cachedBufferSec = VLC_CACHE_MS / 1000.0
-                                evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                                if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
                                 if (w > 0 && h > 0) {
                                     commitVlcVideoReady(evSeq, w, h)
-                                }
-                            }
-                        }
-                        VlcMediaPlayer.Event.Vout -> {
-                            if (ev.voutCount > 0) {
-                                vlcSawVout = true
-                                val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
-                                val w = vt?.width ?: 0
-                                val h = vt?.height ?: 0
-                                updateVlcFps(vp)
-                                mainHandler.post {
-                                    if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                    if (w > 0 && h > 0) {
-                                        commitVlcVideoReady(evSeq, w, h)
-                                    } else if (!vlcFirstFrameRendered) {
-                                        // Never call blocking LibVLC JNI on Main thread; TimeChanged reports exact dims safely from event thread
-                                        pendingVlcVoutReadyRunnable?.let { mainHandler.removeCallbacks(it) }
-                                        val r = Runnable {
-                                            if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered) return@Runnable
-                                            commitVlcVideoReady(evSeq, 0, 0)
-                                        }
-                                        pendingVlcVoutReadyRunnable = r
-                                        mainHandler.postDelayed(r, 250L)
+                                } else if (!vlcFirstFrameRendered) {
+                                    // LibVLC HW MediaCodec / MPEG-TS often fires Vout before currentVideoTrack populates dims:
+                                    // wait 250ms then commit ready without fake dims so #channel-loader never blocks live video
+                                    pendingVlcVoutReadyRunnable?.let { mainHandler.removeCallbacks(it) }
+                                    val r = Runnable {
+                                        if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered) return@Runnable
+                                        val vt2 = try { vlcPlayer?.currentVideoTrack } catch (_: Exception) { null }
+                                        commitVlcVideoReady(evSeq, vt2?.width ?: 0, vt2?.height ?: 0)
                                     }
+                                    pendingVlcVoutReadyRunnable = r
+                                    mainHandler.postDelayed(r, 250L)
                                 }
                             }
                         }
-                        VlcMediaPlayer.Event.TimeChanged -> {
-                            val tMs = try { vp.time } catch (_: Exception) { -1L }
-                            val lMs = try { vp.length } catch (_: Exception) { 0L }
-                            if (tMs >= 0L) cachedPositionSec = tMs / 1000.0
-                            if (lMs >= 180_000L && (try { vp.isSeekable } catch (_: Exception) { false })) {
-                                cachedDurationSec = lMs / 1000.0
-                                cachedIsVod = true
-                            } else if (lMs > 0L && cachedIsVod) {
-                                cachedDurationSec = lMs / 1000.0
-                            }
-                            if (!vlcIsBuffering && cachedBufferSec <= 0.0) {
-                                cachedBufferSec = VLC_CACHE_MS / 1000.0
-                            }
-                            if (cachedFps <= 0f) updateVlcFps(vp)
-                            if (!vlcFirstFrameRendered) {
-                                val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
-                                val w = vt?.width ?: 0
-                                val h = vt?.height ?: 0
-                                if (w > 0 && h > 0) {
-                                    mainHandler.post {
-                                        if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                        commitVlcVideoReady(evSeq, w, h)
-                                    }
-                                } else if (!vlcSawVout && tMs >= 0L) {
-                                    val vCount = try { vp.videoTracksCount } catch (_: Exception) { -1 }
-                                    if (vCount == 0 && tMs >= 1500L) {
-                                        mainHandler.post {
-                                            if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                            commitVlcVideoReady(evSeq, 0, 0)
-                                        }
-                                    } else if (vlcPlayStartTimeMs < 0L) {
-                                        vlcPlayStartTimeMs = tMs
-                                    } else if (tMs - vlcPlayStartTimeMs >= 6500L) {
-                                        mainHandler.post {
-                                            if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered || vlcSawVout) return@post
-                                            mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
-                                            val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
-                                            pendingVlcKey = null
-                                            if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
-                                                saveVlcVideoKeys()
-                                            }
-                                            stopVlcOnFatalError()
-                                            val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (VLC NO_VIDEO)")
-                                            evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        VlcMediaPlayer.Event.EndReached -> {
-                            mainHandler.post {
-                                if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
-                                evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
-                                evalJs("if(window.onAndroidPlayerEnded)onAndroidPlayerEnded();")
-                            }
-                        }
-                        VlcMediaPlayer.Event.EncounteredError -> {
-                            mainHandler.post {
-                                if (evSeq != vlcPlayingSeq || evSeq != activeVlcSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
-                                mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
-                                val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
-                                pendingVlcKey = null
-                                if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
-                                    saveVlcVideoKeys()
-                                }
-                                stopVlcOnFatalError()
-                                val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC ERROR)")
-                                evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
-                            }
-                        }
-                        else -> {}
                     }
+                    VlcMediaPlayer.Event.TimeChanged -> {
+                        val tMs = try { vp.time } catch (_: Exception) { -1L }
+                        val lMs = try { vp.length } catch (_: Exception) { 0L }
+                        if (tMs >= 0L) cachedPositionSec = tMs / 1000.0
+                        if (lMs > 0L) {
+                            cachedDurationSec = lMs / 1000.0
+                            cachedIsVod = true
+                        }
+                        if (!vlcIsBuffering && cachedBufferSec <= 0.0) {
+                            cachedBufferSec = VLC_CACHE_MS / 1000.0
+                        }
+                        if (cachedFps <= 0f) updateVlcFps(vp)
+                        if (!vlcFirstFrameRendered) {
+                            val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
+                            val w = vt?.width ?: 0
+                            val h = vt?.height ?: 0
+                            if (w > 0 && h > 0) {
+                                mainHandler.post {
+                                    if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                                    commitVlcVideoReady(evSeq, w, h)
+                                }
+                            } else if (!vlcSawVout && tMs >= 0L) {
+                                if (vlcPlayStartTimeMs < 0L) {
+                                    vlcPlayStartTimeMs = tMs
+                                } else if (tMs - vlcPlayStartTimeMs >= 2500L) {
+                                    mainHandler.post {
+                                        if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered || vlcSawVout) return@post
+                                        mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+                                        val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
+                                        pendingVlcKey = null
+                                        if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
+                                            saveVlcVideoKeys()
+                                        }
+                                        stopVlcOnFatalError()
+                                        val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (VLC NO_VIDEO)")
+                                        evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    VlcMediaPlayer.Event.EndReached -> {
+                        mainHandler.post {
+                            if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                            mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+                            evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
+                            evalJs("if(window.onAndroidPlayerEnded)onAndroidPlayerEnded();")
+                        }
+                    }
+                    VlcMediaPlayer.Event.EncounteredError -> {
+                        mainHandler.post {
+                            if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
+                            mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+                            val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
+                            pendingVlcKey = null
+                            if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
+                                saveVlcVideoKeys()
+                            }
+                            stopVlcOnFatalError()
+                            val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC ERROR)")
+                            evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                        }
+                    }
+                    else -> {}
                 }
-                libVlc = vlc
-                vlcPlayer = vp
-                vp
-            } catch (_: Exception) {
-                null
             }
+            libVlc = vlc
+            vlcPlayer = vp
+            vp
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -1177,27 +1123,15 @@ class MainActivity : AppCompatActivity() {
         libVlc = null
         vlcPlayingSeq = -1
         activeVlcSeq = -1
-        vlcAttachGen++
         if (oldVp != null) {
-            try { oldVp.setEventListener(null) } catch (_: Exception) {}
+            try {
+                oldVp.setEventListener(null)
+                oldVp.detachViews()
+            } catch (_: Exception) {}
         }
         if (oldVp != null || oldVlc != null) {
             submitVlcTask {
-                // Always stop LibVLC BEFORE detaching/releasing Surface to prevent Amlogic/Rockchip MediaCodec SIGSEGV
                 try { oldVp?.stop() } catch (_: Exception) {}
-                if (oldVp != null) {
-                    val done = java.util.concurrent.CountDownLatch(1)
-                    mainHandler.post {
-                        try {
-                            if (vlcViewsAttached) {
-                                oldVp.detachViews()
-                                vlcViewsAttached = false
-                            }
-                        } catch (_: Exception) {}
-                        done.countDown()
-                    }
-                    try { done.await(400L, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-                }
                 try { oldVp?.release() } catch (_: Exception) {}
                 try { oldVlc?.release() } catch (_: Exception) {}
             }
@@ -1216,7 +1150,6 @@ class MainActivity : AppCompatActivity() {
         cancelPendingVlcLayoutWait()
         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
         mainHandler.removeCallbacks(vlcIdleReleaseRunnable)
-        val detachGen = ++vlcAttachGen
         isVlcActive = false
         vlcFirstFrameRendered = false
         vlcIsBuffering = false
@@ -1226,29 +1159,18 @@ class MainActivity : AppCompatActivity() {
         vlcSawVout = false
         pendingVlcKey = null
         abandonVlcAudioFocus()
+        vlcVideoLayout.visibility = View.GONE
         if (releaseInstance) {
-            vlcVideoLayout.visibility = View.GONE
             releaseVlcInstanceAsync()
             return
         }
         val vp = vlcPlayer
         if (vp != null) {
+            try { vp.detachViews() } catch (_: Exception) {}
             submitVlcTask {
                 try { vp.stop() } catch (_: Exception) {}
-                mainHandler.post {
-                    if (detachGen == vlcAttachGen && !isVlcActive) {
-                        if (vlcViewsAttached) {
-                            try { vp.detachViews() } catch (_: Exception) {}
-                            vlcViewsAttached = false
-                        }
-                        vlcVideoLayout.visibility = View.GONE
-                    }
-                }
             }
             mainHandler.postDelayed(vlcIdleReleaseRunnable, VLC_IDLE_RELEASE_MS)
-        } else {
-            vlcViewsAttached = false
-            vlcVideoLayout.visibility = View.GONE
         }
     }
 
@@ -1257,8 +1179,7 @@ class MainActivity : AppCompatActivity() {
         referer: String?,
         notifyFallback: Boolean,
         forceSwVlc: Boolean = false,
-        seekToMs: Long = C.TIME_UNSET,
-        isVodStream: Boolean = false
+        seekToMs: Long = C.TIME_UNSET
     ): Boolean {
         if (!isSafePublicHttpUrl(url)) return false
         cancelPendingSurfaceCallbacks()
@@ -1276,24 +1197,18 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
 
         val playSeq = currentPlaySeq
-        val sameUrlReconnect = url.equals(currentPlayUrl, ignoreCase = false) && !isVodStream
-        if (!sameUrlReconnect) {
-            vlcRebufferBoostMs = 0
-        }
-        vlcAttachGen++
         stoppedByLifecycle = false
         needsReprepareOnResume = false
         isVlcActive = true
         vlcFirstFrameRendered = false
         vlcIsBuffering = true
+        vlcPlayingSeq = -1
         activeVlcSeq = playSeq
-        vlcPlayingSeq = playSeq
         vlcFromFallback = notifyFallback
         vlcUsedSoftwareDecode = forceSwVlc || (videoDecoderMode == "sw")
         vlcPlayStartTimeMs = -1L
         vlcSawVout = false
         pendingVlcKey = channelKeyFromUrl(url)
-        cachedIsVod = isVodStream
         cachedBufferSec = 0.0
         cachedPositionSec = if (seekToMs > 0L) seekToMs / 1000.0 else 0.0
         cachedDurationSec = 0.0
@@ -1319,11 +1234,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val cleanRef = sanitizeVlcOptionUrl(referer)
+        val cleanRef = sanitizeHttpHeaderValue(referer)?.takeIf { isSafePublicHttpUrl(it) }
         val useSw = vlcUsedSoftwareDecode
         val lowRam = isLowRamAndroidDevice()
-        val baseCache = if (isVodStream) VLC_VOD_CACHE_MS else if (lowRam) VLC_LOW_RAM_CACHE_MS else VLC_CACHE_MS
-        val effCache = (baseCache + vlcRebufferBoostMs).coerceAtMost(6000)
 
         var launched = false
         fun attachAndLaunchVlc() {
@@ -1332,45 +1245,35 @@ class MainActivity : AppCompatActivity() {
             launched = true
             cancelPendingVlcLayoutWait()
             try {
-                // Zero-Detach Fast Zap: keep SurfaceView attached across channel switches
-                if (!vlcViewsAttached) {
-                    vp.attachViews(vlcVideoLayout, null, false, false)
-                    vlcViewsAttached = true
-                }
+                try { vp.detachViews() } catch (_: Exception) {}
+                vp.attachViews(vlcVideoLayout, null, false, false)
                 applyVlcScaleMode()
             } catch (_: Exception) {
-                vlcViewsAttached = false
                 stopVlcOnFatalError()
                 val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC SURFACE)")
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                 return
             }
             submitVlcTask {
-                if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive || jsPaused) return@submitVlcTask
+                if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
                 try {
                     val parsedUri = Uri.parse(url)
                     val host = parsedUri.host ?: throw UnknownHostException("Missing host")
                     safePublicDns.lookup(host)
                     try { vp.stop() } catch (_: Exception) {}
-                    if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive || jsPaused) return@submitVlcTask
+                    if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive) return@submitVlcTask
                     val media = Media(vlc, parsedUri)
                     media.setHWDecoderEnabled(!useSw, false)
-                    media.addOption(":network-caching=$effCache")
-                    media.addOption(":live-caching=$effCache")
-                    media.addOption(":clock-jitter=0")
-                    media.addOption(":clock-synchro=0")
-                    media.addOption(":drop-late-frames")
-                    media.addOption(":skip-frames")
+                    media.addOption(":network-caching=$VLC_CACHE_MS")
+                    media.addOption(":live-caching=$VLC_CACHE_MS")
                     media.addOption(":avcodec-threads=0")
                     media.addOption(":http-user-agent=$USER_AGENT")
                     media.addOption(":http-reconnect")
-                    media.addOption(":http-continuous")
                     if (useSw) {
                         media.addOption(":deinterlace=1")
-                        media.addOption(":deinterlace-mode=${if (lowRam) "blend" else "linear"}")
+                        media.addOption(":deinterlace-mode=${if (lowRam) "blend" else "yadif"}")
                         if (lowRam) {
                             media.addOption(":avcodec-fast")
-                            media.addOption(":avcodec-skiploopfilter=1")
                         }
                     }
                     if (seekToMs > 0L) {
@@ -1379,9 +1282,9 @@ class MainActivity : AppCompatActivity() {
                     if (cleanRef != null) {
                         media.addOption(":http-referrer=$cleanRef")
                     }
+                    vlcPlayingSeq = playSeq
                     vp.media = media
                     media.release()
-                    if (playSeq != currentPlaySeq || !isPlayingActive || !isVlcActive || jsPaused) return@submitVlcTask
                     vp.play()
                 } catch (_: Exception) {
                     mainHandler.post {
@@ -1395,10 +1298,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Fast path: when VLCVideoLayout is already attached and laid out, launch immediately with zero frame delay
-        if (vlcViewsAttached && vlcVideoLayout.width > 0 && vlcVideoLayout.height > 0) {
-            attachAndLaunchVlc()
-        } else if (vlcVideoLayout.width > 0 && vlcVideoLayout.height > 0 && vlcVideoLayout.isLaidOut) {
+        // Wait until VLCVideoLayout completes layout with non-zero dimensions before attaching SurfaceView & starting vout
+        if (vlcVideoLayout.width > 0 && vlcVideoLayout.height > 0 && vlcVideoLayout.isLaidOut) {
             vlcVideoLayout.post { attachAndLaunchVlc() }
         } else {
             val layoutListener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
@@ -1450,7 +1351,7 @@ class MainActivity : AppCompatActivity() {
 
         val renderersFactory = DefaultRenderersFactory(this)
             // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all Android TV boxes & phones
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .setAllowedVideoJoiningTimeMs(5000L)
 
@@ -1485,13 +1386,13 @@ class MainActivity : AppCompatActivity() {
         val lowRamTv = isLowRamAndroidDevice()
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (lowRamTv) 15000 else 25000,
-                if (lowRamTv) 35000 else 60000,
-                1500,
-                if (lowRamTv) 3500 else 4500
+                if (lowRamTv) 10000 else 15000,
+                if (lowRamTv) 25000 else 45000,
+                2000,
+                if (lowRamTv) 4000 else 5000
             )
-            .setBackBuffer(if (lowRamTv) 4000 else 8000, true)
-            .setTargetBufferBytes(if (lowRamTv) 28 * 1024 * 1024 else 72 * 1024 * 1024)
+            .setBackBuffer(if (lowRamTv) 2000 else 6000, true)
+            .setTargetBufferBytes(if (lowRamTv) 24 * 1024 * 1024 else 64 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -1601,7 +1502,6 @@ class MainActivity : AppCompatActivity() {
                 readyProbeStartPosMs = -1L
                 readyProbeStartWallMs = 0L
                 val errSeq = currentPlaySeq
-                val savedSeekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
                 if (isVideoDecoderError(error) && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty() && isPlayingActive) {
                     if (!playerUsesSoftwareVideo && !swTriedInSession) {
                         mainHandler.post {
@@ -1618,7 +1518,7 @@ class MainActivity : AppCompatActivity() {
                             hwTriedInSession = true
                             mainHandler.post {
                                 if (errSeq == currentPlaySeq && isPlayingActive) {
-                                    playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer, seekToMs = savedSeekMs)
+                                    playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer)
                                 }
                             }
                             return
@@ -1628,7 +1528,7 @@ class MainActivity : AppCompatActivity() {
                         vlcTriedInSession = true
                         mainHandler.post {
                             if (errSeq == currentPlaySeq && isPlayingActive) {
-                                if (!startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true, seekToMs = savedSeekMs, isVodStream = cachedIsVod)) {
+                                if (!startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true)) {
                                     val msg = JSONObject.quote("სტრიმი მიუწვდომელია (Exo ${error.errorCodeName})")
                                     evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                                 }
@@ -1740,14 +1640,11 @@ class MainActivity : AppCompatActivity() {
         while (i + 188 <= len) {
             if ((bytes[i].toInt() and 0xFF) != 0x47) { i += 188; continue }
             val b1 = bytes[i + 1].toInt() and 0xFF
-            if ((b1 and 0x80) != 0) { i += 188; continue } // transport_error_indicator
             if ((b1 and 0x40) == 0) { i += 188; continue }
             val pid = ((b1 and 0x1F) shl 8) or (bytes[i + 2].toInt() and 0xFF)
-            val b3 = bytes[i + 3].toInt() and 0xFF
-            if ((b3 and 0xC0) != 0) { i += 188; continue } // scrambled packet
-            val afc = (b3 ushr 4) and 0x03
+            val afc = (bytes[i + 3].toInt() ushr 4) and 0x03
             var idx = i + 4
-            if (afc == 0 || afc == 2) { i += 188; continue }
+            if (afc == 2) { i += 188; continue }
             if (afc == 3) idx += 1 + (bytes[idx].toInt() and 0xFF)
             if (idx >= i + 188) { i += 188; continue }
 
@@ -1777,28 +1674,21 @@ class MainActivity : AppCompatActivity() {
                 while (pos + 5 <= crcPos) {
                     val st = bytes[pos].toInt() and 0xFF
                     val esLen = ((bytes[pos + 3].toInt() and 0x0F) shl 8) or (bytes[pos + 4].toInt() and 0xFF)
-                    var dvbAudioCodec = ""
-                    var lg = ""
-                    var dp = pos + 5
-                    val dEnd = minOf(dp + esLen, crcPos)
-                    while (dp + 2 <= dEnd) {
-                        val dTag = bytes[dp].toInt() and 0xFF
-                        val dLen = bytes[dp + 1].toInt() and 0xFF
-                        if (dTag == 0x0A && dLen >= 3 && dp + 5 <= dEnd && lg.isEmpty()) {
-                            lg = String(bytes, dp + 2, 3, Charsets.US_ASCII)
-                        } else if (st == 0x06) {
-                            when (dTag) {
-                                0x6A -> dvbAudioCodec = "AC-3"
-                                0x7A -> dvbAudioCodec = "DD+"
-                                0x7B -> dvbAudioCodec = "DTS"
-                            }
-                        }
-                        dp += 2 + dLen
-                    }
-                    if (isTsAudioStreamType(st) || dvbAudioCodec.isNotEmpty()) {
+                    if (isTsAudioStreamType(st)) {
                         audioEntries.add(pos)
-                        val codecName = if (dvbAudioCodec.isNotEmpty()) dvbAudioCodec else formatTsStreamTypeCodec(st)
-                        entryTracks.add(TsMuxedAudioTrack(lg, codecName))
+                        var lg = ""
+                        var dp = pos + 5
+                        val dEnd = minOf(dp + esLen, crcPos)
+                        while (dp + 2 <= dEnd) {
+                            val dTag = bytes[dp].toInt() and 0xFF
+                            val dLen = bytes[dp + 1].toInt() and 0xFF
+                            if (dTag == 0x0A && dLen >= 3 && dp + 5 <= dEnd) {
+                                lg = String(bytes, dp + 2, 3, Charsets.US_ASCII)
+                                break
+                            }
+                            dp += 2 + dLen
+                        }
+                        entryTracks.add(TsMuxedAudioTrack(lg, formatTsStreamTypeCodec(st)))
                     }
                     pos += 5 + esLen
                 }
@@ -1875,7 +1765,7 @@ class MainActivity : AppCompatActivity() {
                 return@Interceptor resp
             }
 
-            val maxRewriteBytes = if (isLowRamAndroidDevice()) 6_500_000L else 8_500_000L
+            val maxRewriteBytes = if (isLowRamAndroidDevice()) 4_000_000L else 8_000_000L
             val contentLen = body.contentLength()
             if (contentLen in 0L..375L || contentLen > maxRewriteBytes) {
                 return@Interceptor resp
@@ -1897,7 +1787,7 @@ class MainActivity : AppCompatActivity() {
 
             if (!tsSegmentInspected && peekTracks.size == 1) {
                 tsSegmentInspected = true
-                tsNoPmtCount.set(0)
+                tsNoPmtCount = 0
                 tsSingleAudioConfirmed = true
                 if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
                     applyPreferredAudioForSingleTs(reqSeq, preferredAudioLang)
@@ -1931,12 +1821,13 @@ class MainActivity : AppCompatActivity() {
             val wasInspected = tsSegmentInspected
             if (tracks.isNotEmpty()) {
                 tsSegmentInspected = true
-                tsNoPmtCount.set(0)
+                tsNoPmtCount = 0
                 if (tracks.size == 1) {
                     tsSingleAudioConfirmed = true
                 }
             } else {
-                val miss = tsNoPmtCount.incrementAndGet()
+                val miss = tsNoPmtCount + 1
+                tsNoPmtCount = miss
                 if (miss >= 3) {
                     tsSingleAudioConfirmed = true
                 }
@@ -2004,12 +1895,6 @@ class MainActivity : AppCompatActivity() {
         if (!isPlayingActive || isVlcActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || jsPaused || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
         val p = exoPlayer ?: return
         if (!p.playWhenReady) return
-        if (p.videoFormat == null && p.audioFormat != null && p.playbackState == Player.STATE_READY) {
-            // Audio-only radio stream: never kill as NO_VIDEO
-            readyProbeStartPosMs = -1L
-            readyProbeStartWallMs = 0L
-            return
-        }
         if (p.playbackState != Player.STATE_READY) {
             // Keep polling while briefly re-buffering without resetting readyProbeStartWallMs
             if (p.playbackState == Player.STATE_BUFFERING && readyProbeStartWallMs > 0L) {
@@ -2100,16 +1985,8 @@ class MainActivity : AppCompatActivity() {
         hwTriedInSession = true
         swTriedInSession = true
         pendingSwVideoKey = channelKeyFromUrl(url)
-        val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
         evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
-        playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer, seekToMs = seekMs)
-    }
-
-    private fun sanitizeVlcOptionUrl(raw: String?): String? {
-        val clean = sanitizeHttpHeaderValue(raw)?.takeIf { isSafePublicHttpUrl(it) } ?: return null
-        if (clean.startsWith("-") || clean.startsWith(":")) return null
-        if (clean.indexOf(' ') >= 0 || clean.indexOf('"') >= 0 || clean.indexOf('\'') >= 0 || clean.indexOf(';') >= 0) return null
-        return clean
+        playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer)
     }
 
     private fun sanitizeHttpHeaderValue(raw: String?): String? {
@@ -2128,13 +2005,9 @@ class MainActivity : AppCompatActivity() {
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true
         if (Regex("^(0x[0-9a-f]+|\\d+)$", RegexOption.IGNORE_CASE).matches(h)) return true
         if (h.contains(":")) {
-            return h == "::" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" ||
-                Regex("^fe[89ab][0-9a-f]:").containsMatchIn(h) || h.startsWith("fe80:") ||
-                h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:") ||
-                h.startsWith("64:ff9b:") || h.startsWith("2002:")
+            return h == "::" || h == "::1" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")
         }
-        if (Regex("^0[0-7]+\\.").containsMatchIn(h)) return true // octal IPv4
-        if (Regex("^\\d{1,3}\\.\\d{1,3}(\\.\\d{1,3})?$").matches(h)) return true // short-form IPv4
         val m = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$").matchEntire(h)
         if (m != null) {
             val a = m.groupValues[1].toInt()
@@ -2183,7 +2056,6 @@ class MainActivity : AppCompatActivity() {
         videoAspectFrame.resizeMode = currentResizeMode
         firstFrameRendered = false
         needsReprepareOnResume = false
-        lastAspectRatio = 0f
         cachedBufferSec = 0.0
         cachedFps = 0f
         lastReportedBitrateBps = 0
@@ -2198,29 +2070,16 @@ class MainActivity : AppCompatActivity() {
         val itemBuilder = MediaItem.Builder().setUri(uri).setTag(currentPlaySeq)
         if (isHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            if (!cachedIsVod) {
-                itemBuilder.setLiveConfiguration(
-                    MediaItem.LiveConfiguration.Builder()
-                        .setTargetOffsetMs(4500L)
-                        .setMinPlaybackSpeed(0.97f)
-                        .setMaxPlaybackSpeed(1.03f)
-                        .build()
-                )
-            }
         }
         val mediaItem = itemBuilder.build()
 
         val cleanRef = sanitizeHttpHeaderValue(referer)?.takeIf { isSafePublicHttpUrl(it) }
         val mediaSource = if (cleanRef != null) {
             val refUri = Uri.parse(cleanRef)
-            val refAuth = refUri.authority
-            val reqProps = if (!refAuth.isNullOrBlank()) {
-                mapOf("Referer" to cleanRef, "Origin" to "${refUri.scheme}://$refAuth")
-            } else {
-                mapOf("Referer" to cleanRef)
-            }
+            val refOrigin = "${refUri.scheme}://${refUri.authority}"
+            val reqProps = mapOf("Referer" to cleanRef, "Origin" to refOrigin)
             val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
-            val errorPolicy = DefaultLoadErrorHandlingPolicy(2)
+            val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
             if (isHls) {
                 val hlsHttp = OkHttpDataSource.Factory(hlsOkHttpClient!!)
                     .setUserAgent(USER_AGENT)
@@ -2314,8 +2173,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPortal() {
         mainHandler.removeCallbacks(bootTimeoutRunnable)
-        pendingHideOverlaysRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingHideOverlaysRunnable = null
         portalLoadFinished = false
         portalHasError = false
         portalErrorIsTimeout = false
@@ -2340,8 +2197,6 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             mainHandler.removeCallbacks(bootTimeoutRunnable)
-            pendingHideOverlaysRunnable?.let { mainHandler.removeCallbacks(it) }
-            pendingHideOverlaysRunnable = null
             portalHasError = true
             portalErrorIsTimeout = isTimeout
             splashOverlay.animate().cancel()
@@ -2423,7 +2278,7 @@ class MainActivity : AppCompatActivity() {
         tsManualAudioSelected = false
         tsSegmentInspected = false
         tsSingleAudioConfirmed = false
-        tsNoPmtCount.set(0)
+        tsNoPmtCount = 0
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
         mainHandler.removeCallbacks(telemetryTicker)
         stopVlcInternal()
@@ -2577,18 +2432,11 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if ((!portalHasError || portalErrorIsTimeout) && isAllowedPortalUrl(url)) {
-                    pendingHideOverlaysRunnable?.let { mainHandler.removeCallbacks(it) }
-                    val r = Runnable {
-                        pendingHideOverlaysRunnable = null
-                        hidePortalOverlays()
-                    }
-                    pendingHideOverlaysRunnable = r
-                    mainHandler.postDelayed(r, 120L)
+                    mainHandler.postDelayed({ hidePortalOverlays() }, 120L)
                 }
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                if (view !== webView) return true
                 recreateWebViewAfterCrash()
                 return true
             }
@@ -2690,27 +2538,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
-        if (splashOverlay.visibility == View.VISIBLE) {
-            return when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_NUMPAD_ENTER,
-                KeyEvent.KEYCODE_CHANNEL_UP,
-                KeyEvent.KEYCODE_CHANNEL_DOWN,
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                KeyEvent.KEYCODE_MEDIA_PLAY,
-                KeyEvent.KEYCODE_MEDIA_PAUSE,
-                KeyEvent.KEYCODE_MEDIA_REWIND,
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> true
-                else -> super.dispatchKeyEvent(event)
-            }
-        }
-        if (errorOverlay.visibility != View.VISIBLE) {
-            val allowRepeat = event.keyCode == KeyEvent.KEYCODE_MEDIA_REWIND || event.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+        if (errorOverlay.visibility != View.VISIBLE && splashOverlay.visibility != View.VISIBLE) {
             val hwAct = when (event.keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> "ch_up"
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> "ch_down"
@@ -2728,7 +2556,7 @@ class MainActivity : AppCompatActivity() {
                 else -> null
             }
             if (hwAct != null) {
-                if (event.action == KeyEvent.ACTION_DOWN && (allowRepeat || event.repeatCount == 0)) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                     evalJs("if(window.onAndroidHardwareKey)onAndroidHardwareKey('$hwAct');")
                 }
                 if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
@@ -2747,10 +2575,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 if (isVlcActive) {
                     val vp = vlcPlayer
-                    val seq = activeVlcSeq
-                    if (vp != null && seq > 0) {
+                    val seq = vlcPlayingSeq
+                    if (vp != null) {
                         submitVlcTask {
-                            if (seq == activeVlcSeq && isVlcActive) {
+                            if (seq == vlcPlayingSeq && isVlcActive) {
                                 try { vp.pause() } catch (_: Exception) {}
                             }
                         }
@@ -2811,11 +2639,7 @@ class MainActivity : AppCompatActivity() {
         if (pendingApk != null && pendingApk.exists()) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
                 pendingInstallApk = null
-                if (verifyDownloadedApkSignature(pendingApk)) {
-                    launchApkInstaller(pendingApk)
-                } else {
-                    try { pendingApk.delete() } catch (_: Exception) {}
-                }
+                launchApkInstaller(pendingApk)
             }
         }
 
@@ -2832,17 +2656,16 @@ class MainActivity : AppCompatActivity() {
                         currentPlayReferer,
                         notifyFallback = false,
                         forceSwVlc = vlcUsedSoftwareDecode,
-                        seekToMs = savedSeekMs,
-                        isVodStream = cachedIsVod
+                        seekToMs = savedSeekMs
                     )
                 } else {
                     setNativeVideoLayerActive(true)
                     requestVlcAudioFocus()
                     val vp = vlcPlayer
-                    val seq = activeVlcSeq
-                    if (vp != null && seq > 0) {
+                    val seq = vlcPlayingSeq
+                    if (vp != null) {
                         submitVlcTask {
-                            if (seq == activeVlcSeq && isVlcActive && !jsPaused) {
+                            if (seq == vlcPlayingSeq && isVlcActive && !jsPaused) {
                                 try { vp.play() } catch (_: Exception) {}
                             }
                         }
@@ -2924,9 +2747,6 @@ class MainActivity : AppCompatActivity() {
             val installedInfo = packageManager.getPackageInfo(packageName, flags)
             val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return false
             if (archiveInfo.packageName != packageName) return false
-            val installedVer = PackageInfoCompat.getLongVersionCode(installedInfo)
-            val archiveVer = PackageInfoCompat.getLongVersionCode(archiveInfo)
-            if (archiveVer < installedVer) return false
             val installedDigests = extractPackageCertDigests(installedInfo)
             val archiveDigests = extractPackageCertDigests(archiveInfo)
             installedDigests.isNotEmpty() && installedDigests == archiveDigests
@@ -2963,16 +2783,11 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         cancelPendingSurfaceCallbacks()
         cancelPendingVlcLayoutWait()
-        pendingHideOverlaysRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingHideOverlaysRunnable = null
         mainHandler.removeCallbacks(bootTimeoutRunnable)
         mainHandler.removeCallbacks(hwFreezeCheckRunnable)
         mainHandler.removeCallbacks(telemetryTicker)
         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
         mainHandler.removeCallbacks(vlcIdleReleaseRunnable)
-        try { okHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
-        try { hlsOkHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
-        try { otaOkHttpClient?.dispatcher?.cancelAll() } catch (_: Exception) {}
         abandonVlcAudioFocus()
         releaseVlcInstanceAsync()
         try {
@@ -3000,16 +2815,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getEngineName(): String {
-            return "LibVLC SW"
+            return "ExoPlayer"
         }
 
         @JavascriptInterface
         fun getActiveNativeEngine(): String {
-            return if (isVlcActive) {
-                if (vlcUsedSoftwareDecode) "LibVLC SW" else "LibVLC HW"
-            } else {
-                "Exo"
-            }
+            return if (isVlcActive) "VLC" else "Exo"
         }
 
         @JavascriptInterface
@@ -3021,7 +2832,7 @@ class MainActivity : AppCompatActivity() {
         fun setVideoDecoderMode(mode: String) {
             runOnUiThread {
                 val m = mode.trim().lowercase()
-                videoDecoderMode = if (m == "hw") "hw" else "sw"
+                videoDecoderMode = if (m == "hw" || m == "sw") m else "auto"
                 try {
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                         .edit()
@@ -3030,22 +2841,25 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
                 if (isPlayingActive && currentPlayUrl.isNotEmpty()) {
                     currentPlaySeq++
-                    val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
+                    val wantSw = when (videoDecoderMode) {
+                        "sw" -> true
+                        "hw" -> false
+                        else -> swVideoChannelKeys.contains(channelKeyFromUrl(currentPlayUrl))
+                    }
+                    hwTriedInSession = !wantSw
+                    swTriedInSession = wantSw
+                    vlcTriedInSession = false
+                    pendingSwVideoKey = null
+                    readyProbeStartPosMs = -1L
+                    readyProbeStartWallMs = 0L
                     tsMuxedTracks = emptyList()
                     tsActiveAudioIdx = 0
                     tsManualAudioSelected = false
                     tsSegmentInspected = false
                     tsSingleAudioConfirmed = false
-                    tsNoPmtCount.set(0)
-                    val forceSw = (videoDecoderMode != "hw")
-                    startVlcPlayback(
-                        currentPlayUrl,
-                        currentPlayReferer,
-                        notifyFallback = false,
-                        forceSwVlc = forceSw,
-                        seekToMs = seekMs,
-                        isVodStream = cachedIsVod
-                    )
+                    tsNoPmtCount = 0
+                    val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
+                    playInternal(currentPlayUrl, preferSoftwareVideo = wantSw, referer = currentPlayReferer, seekToMs = seekMs)
                 }
             }
         }
@@ -3062,7 +2876,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun checkApkUpdate() {
-            val client = otaOkHttpClient ?: okHttpClient ?: return
+            val client = okHttpClient ?: return
             submitIoTask {
                 try {
                     val req = Request.Builder()
@@ -3128,11 +2942,9 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun startApkUpdate() {
-            if (!isApkDownloading.compareAndSet(false, true)) return
-            val client = otaOkHttpClient ?: okHttpClient ?: run {
-                isApkDownloading.set(false)
-                return
-            }
+            if (isApkDownloading) return
+            val client = okHttpClient ?: return
+            isApkDownloading = true
             submitIoTask {
                 val updDir = File(cacheDir, "updates")
                 val tmpFile = File(updDir, "ottgeo-update.tmp")
@@ -3222,7 +3034,7 @@ class MainActivity : AppCompatActivity() {
                     val err = JSONObject.quote("ქსელის შეცდომა გადმოწერისას")
                     evalJs("if(window.onAndroidApkUpdateProgress)onAndroidApkUpdateProgress(0,$err,true);")
                 } finally {
-                    isApkDownloading.set(false)
+                    isApkDownloading = false
                 }
             }
         }
@@ -3266,15 +3078,6 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun playVlcWithHeaders(url: String, referer: String) {
-            playVlcInternalBridge(url, referer, isVodStream = false)
-        }
-
-        @JavascriptInterface
-        fun playVlcVod(url: String, referer: String) {
-            playVlcInternalBridge(url, referer, isVodStream = true)
-        }
-
-        private fun playVlcInternalBridge(url: String, referer: String, isVodStream: Boolean) {
             val trimmed = url.trim()
             if (!isSafePublicHttpUrl(trimmed)) {
                 runOnUiThread {
@@ -3283,20 +3086,15 @@ class MainActivity : AppCompatActivity() {
                 }
                 return
             }
-            val cleanRef = sanitizeVlcOptionUrl(referer)
+            val cleanRef = sanitizeHttpHeaderValue(referer)?.takeIf { isSafePublicHttpUrl(it) }
             runOnUiThread {
                 currentPlaySeq++
                 activePreparedSeq = -1
                 hwFreezeCheckSeq = -1
                 isPlayingActive = true
-                lastAspectRatio = 0f
-                val prevUrl = currentPlayUrl
                 currentPlayUrl = trimmed
                 currentPlayReferer = cleanRef
-                if (prevUrl != trimmed) {
-                    vlcRebufferBoostMs = 0
-                }
-                cachedIsVod = isVodStream
+                cachedIsVod = false
                 jsPaused = false
                 needsReprepareOnResume = false
                 resumePositionMs = C.TIME_UNSET
@@ -3305,10 +3103,10 @@ class MainActivity : AppCompatActivity() {
                 tsManualAudioSelected = false
                 tsSegmentInspected = false
                 tsSingleAudioConfirmed = false
-                tsNoPmtCount.set(0)
+                tsNoPmtCount = 0
                 vlcTriedInSession = true
                 val forceSw = (videoDecoderMode != "hw")
-                if (!startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = forceSw, isVodStream = isVodStream)) {
+                if (!startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = forceSw)) {
                     stopVlcOnFatalError()
                     val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
                     evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
@@ -3318,16 +3116,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun play(url: String) {
-            playVlcInternalBridge(url, "", isVodStream = false)
+            playWithHeaders(url, "")
         }
 
         @JavascriptInterface
         fun playWithHeaders(url: String, referer: String) {
-            playVlcInternalBridge(url, referer, isVodStream = false)
-        }
-
-        @JavascriptInterface
-        fun playExoFallback(url: String, referer: String) {
             val trimmed = url.trim()
             if (!isSafePublicHttpUrl(trimmed)) {
                 runOnUiThread {
@@ -3342,7 +3135,6 @@ class MainActivity : AppCompatActivity() {
                 isPlayingActive = true
                 currentPlayUrl = trimmed
                 currentPlayReferer = cleanRef
-                lastAspectRatio = 0f
                 cachedIsVod = false
                 jsPaused = false
                 needsReprepareOnResume = false
@@ -3352,10 +3144,21 @@ class MainActivity : AppCompatActivity() {
                 tsManualAudioSelected = false
                 tsSegmentInspected = false
                 tsSingleAudioConfirmed = false
-                tsNoPmtCount.set(0)
+                tsNoPmtCount = 0
                 val chKey = channelKeyFromUrl(trimmed)
-                vlcTriedInSession = true
-                val wantSw = (videoDecoderMode == "sw") || swVideoChannelKeys.contains(chKey)
+                if (videoDecoderMode == "auto" && isVlcKeyActive(chKey)) {
+                    vlcTriedInSession = true
+                    if (startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = true)) {
+                        return@runOnUiThread
+                    }
+                    vlcTriedInSession = false
+                }
+                vlcTriedInSession = false
+                val wantSw = when (videoDecoderMode) {
+                    "sw" -> true
+                    "hw" -> false
+                    else -> swVideoChannelKeys.contains(chKey)
+                }
                 hwTriedInSession = !wantSw
                 swTriedInSession = wantSw
                 pendingSwVideoKey = null
@@ -3388,7 +3191,6 @@ class MainActivity : AppCompatActivity() {
                 firstFrameRendered = false
                 currentPlayUrl = ""
                 currentPlayReferer = null
-                lastAspectRatio = 0f
                 cachedIsVod = false
                 jsPaused = false
                 tsMuxedTracks = emptyList()
@@ -3396,7 +3198,7 @@ class MainActivity : AppCompatActivity() {
                 tsManualAudioSelected = false
                 tsSegmentInspected = false
                 tsSingleAudioConfirmed = false
-                tsNoPmtCount.set(0)
+                tsNoPmtCount = 0
                 cachedBufferSec = 0.0
                 cachedPositionSec = 0.0
                 cachedDurationSec = 0.0
@@ -3417,10 +3219,10 @@ class MainActivity : AppCompatActivity() {
                 try {
                     if (isVlcActive) {
                         val vp = vlcPlayer
-                        val seq = activeVlcSeq
-                        if (vp != null && seq > 0) {
+                        val seq = vlcPlayingSeq
+                        if (vp != null) {
                             submitVlcTask {
-                                if (seq == activeVlcSeq && isVlcActive) {
+                                if (seq == vlcPlayingSeq && isVlcActive) {
                                     try { vp.pause() } catch (_: Exception) {}
                                 }
                             }
@@ -3447,16 +3249,15 @@ class MainActivity : AppCompatActivity() {
                                 currentPlayReferer,
                                 notifyFallback = false,
                                 forceSwVlc = vlcUsedSoftwareDecode,
-                                seekToMs = savedSeekMs,
-                                isVodStream = cachedIsVod
+                                seekToMs = savedSeekMs
                             )
                         } else {
                             requestVlcAudioFocus()
                             val vp = vlcPlayer
-                            val seq = activeVlcSeq
-                            if (vp != null && seq > 0) {
+                            val seq = vlcPlayingSeq
+                            if (vp != null) {
                                 submitVlcTask {
-                                    if (seq == activeVlcSeq && isVlcActive && !jsPaused) {
+                                    if (seq == vlcPlayingSeq && isVlcActive && !jsPaused) {
                                         try { vp.play() } catch (_: Exception) {}
                                     }
                                 }
@@ -3516,12 +3317,10 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isVlcActive) {
                     val vp = vlcPlayer ?: return@runOnUiThread
-                    val seq = activeVlcSeq
-                    if (seq > 0) {
-                        submitVlcTask {
-                            if (seq == activeVlcSeq && isVlcActive) {
-                                try { vp.rate = s } catch (_: Exception) {}
-                            }
+                    val seq = vlcPlayingSeq
+                    submitVlcTask {
+                        if (seq == vlcPlayingSeq && isVlcActive) {
+                            try { vp.rate = s } catch (_: Exception) {}
                         }
                     }
                 } else {
@@ -3551,22 +3350,20 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isVlcActive) {
                     val vp = vlcPlayer ?: return@runOnUiThread
-                    val seq = activeVlcSeq
+                    val seq = vlcPlayingSeq
                     val requestedMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
                     cachedPositionSec = requestedMs / 1000.0
                     resumePositionMs = requestedMs
-                    if (seq > 0) {
-                        submitVlcTask {
-                            if (seq != activeVlcSeq || !isVlcActive) return@submitVlcTask
-                            try {
-                                var targetMs = requestedMs
-                                val durMs = vp.length
-                                if (durMs > 1000L) targetMs = targetMs.coerceAtMost(durMs - 1000L)
-                                vp.time = targetMs
-                                cachedPositionSec = targetMs / 1000.0
-                                resumePositionMs = targetMs
-                            } catch (_: Exception) {}
-                        }
+                    submitVlcTask {
+                        if (seq != vlcPlayingSeq || !isVlcActive) return@submitVlcTask
+                        try {
+                            var targetMs = requestedMs
+                            val durMs = vp.length
+                            if (durMs > 1000L) targetMs = targetMs.coerceAtMost(durMs - 1000L)
+                            vp.time = targetMs
+                            cachedPositionSec = targetMs / 1000.0
+                            resumePositionMs = targetMs
+                        } catch (_: Exception) {}
                     }
                     return@runOnUiThread
                 }
@@ -3613,20 +3410,18 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isVlcActive) {
                     val vp = vlcPlayer ?: return@runOnUiThread
-                    val seq = activeVlcSeq
-                    if (seq > 0) {
-                        submitVlcTask {
-                            if (seq != activeVlcSeq || !isVlcActive) return@submitVlcTask
-                            val tracks = try { vp.audioTracks?.filter { it.id >= 0 } } catch (_: Exception) { null }
-                                ?: return@submitVlcTask
-                            if (index in tracks.indices) {
-                                val targetId = tracks[index].id
-                                try { vp.audioTrack = targetId } catch (_: Exception) {}
-                                refreshCachedVlcAudioTracks(vp, overrideActiveTrackId = targetId)
-                                mainHandler.post {
-                                    if (seq == activeVlcSeq && isVlcActive) {
-                                        evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
-                                    }
+                    val seq = vlcPlayingSeq
+                    submitVlcTask {
+                        if (seq != vlcPlayingSeq || !isVlcActive) return@submitVlcTask
+                        val tracks = try { vp.audioTracks?.filter { it.id >= 0 } } catch (_: Exception) { null }
+                            ?: return@submitVlcTask
+                        if (index in tracks.indices) {
+                            val targetId = tracks[index].id
+                            try { vp.audioTrack = targetId } catch (_: Exception) {}
+                            refreshCachedVlcAudioTracks(vp, overrideActiveTrackId = targetId)
+                            mainHandler.post {
+                                if (seq == vlcPlayingSeq && isVlcActive) {
+                                    evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                                 }
                             }
                         }
