@@ -85,7 +85,7 @@ class LiveTvEngine(
     private val hlsOkHttpClient: OkHttpClient
     private val hlsMediaSourceFactory: HlsMediaSource.Factory
     private val defaultMediaSourceFactory: DefaultMediaSourceFactory
-    private val tsRewriter: TsAudioPidRewriter
+    private lateinit var tsRewriter: TsAudioPidRewriter
 
     private var exoPlayer: ExoPlayer? = null
     private var libVlc: LibVLC? = null
@@ -159,7 +159,7 @@ class LiveTvEngine(
         tsRewriter = TsAudioPidRewriter(
             onSingleAudioDetected = { cbSession, pref ->
                 mainHandler.post {
-                    if (cbSession != sessionId || activeMode != PlaybackMode.EXO_HW) return@post
+                    if (!::tsRewriter.isInitialized || cbSession != sessionId || activeMode != PlaybackMode.EXO_HW) return@post
                     val p = exoPlayer ?: return@post
                     if (tsRewriter.muxedLangs.size <= 1 && !tsRewriter.manualAudioSelected && pref.isNotEmpty()) {
                         var audioCount = 0
