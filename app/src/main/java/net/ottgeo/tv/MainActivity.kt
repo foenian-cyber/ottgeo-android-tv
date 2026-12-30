@@ -145,6 +145,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var activeVlcSeq: Int = -1
     @Volatile private var vlcFromFallback: Boolean = false
     @Volatile private var vlcUsedSoftwareDecode: Boolean = false
+    @Volatile private var vlcPlayStartTimeMs: Long = -1L
+    @Volatile private var vlcSawVout: Boolean = false
     @Volatile private var pendingVlcKey: String? = null
 
     private val vlcVideoChannelKeys = ConcurrentHashMap<String, Long>()
@@ -237,7 +239,7 @@ class MainActivity : AppCompatActivity() {
             if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
                 saveVlcVideoKeys()
             }
-            stopVlcInternal()
+            stopVlcOnFatalError()
             val errLabel = if (fromFallback) {
                 "ვიდეო გამოსახულება ვერ ჩაირთო (Exo NO_VIDEO)"
             } else {
@@ -373,8 +375,8 @@ class MainActivity : AppCompatActivity() {
         private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
         private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val VLC_CACHE_MS = 3000
-        private const val VLC_START_TIMEOUT_MS = 9_500L
+        private const val VLC_CACHE_MS = 1800
+        private const val VLC_START_TIMEOUT_MS = 7_500L
         private const val VLC_KEY_TTL_MS = 6L * 60L * 60L * 1000L
         private const val VLC_IDLE_RELEASE_MS = 30_000L
         private const val MAX_APK_BYTES = 150_000_000L
@@ -988,6 +990,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     VlcMediaPlayer.Event.Vout -> {
                         if (ev.voutCount > 0) {
+                            vlcSawVout = true
                             val vt = try { vp.currentVideoTrack } catch (_: Exception) { null }
                             val w = vt?.width ?: 0
                             val h = vt?.height ?: 0
@@ -1032,6 +1035,23 @@ class MainActivity : AppCompatActivity() {
                                     if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive) return@post
                                     commitVlcVideoReady(evSeq, w, h)
                                 }
+                            } else if (!vlcSawVout && tMs >= 0L) {
+                                if (vlcPlayStartTimeMs < 0L) {
+                                    vlcPlayStartTimeMs = tMs
+                                } else if (tMs - vlcPlayStartTimeMs >= 2500L) {
+                                    mainHandler.post {
+                                        if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered || vlcSawVout) return@post
+                                        mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+                                        val badKey = pendingVlcKey ?: channelKeyFromUrl(currentPlayUrl)
+                                        pendingVlcKey = null
+                                        if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
+                                            saveVlcVideoKeys()
+                                        }
+                                        stopVlcOnFatalError()
+                                        val msg = JSONObject.quote("ვიდეო გამოსახულება ვერ ჩაირთო (VLC NO_VIDEO)")
+                                        evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1052,7 +1072,7 @@ class MainActivity : AppCompatActivity() {
                             if (badKey.isNotEmpty() && vlcVideoChannelKeys.remove(badKey) != null) {
                                 saveVlcVideoKeys()
                             }
-                            stopVlcInternal()
+                            stopVlcOnFatalError()
                             val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC ERROR)")
                             evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                         }
@@ -1117,6 +1137,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun stopVlcOnFatalError() {
+        stopVlcInternal()
+        activePreparedSeq = -1
+        isPlayingActive = false
+        firstFrameRendered = false
+        setNativeVideoLayerActive(false)
+    }
+
     private fun stopVlcInternal(releaseInstance: Boolean = false) {
         cancelPendingVlcLayoutWait()
         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
@@ -1126,6 +1154,8 @@ class MainActivity : AppCompatActivity() {
         vlcIsBuffering = false
         vlcPlayingSeq = -1
         activeVlcSeq = -1
+        vlcPlayStartTimeMs = -1L
+        vlcSawVout = false
         pendingVlcKey = null
         abandonVlcAudioFocus()
         vlcVideoLayout.visibility = View.GONE
@@ -1175,6 +1205,8 @@ class MainActivity : AppCompatActivity() {
         activeVlcSeq = playSeq
         vlcFromFallback = notifyFallback
         vlcUsedSoftwareDecode = forceSwVlc || (videoDecoderMode == "sw")
+        vlcPlayStartTimeMs = -1L
+        vlcSawVout = false
         pendingVlcKey = channelKeyFromUrl(url)
         cachedBufferSec = 0.0
         cachedPositionSec = if (seekToMs > 0L) seekToMs / 1000.0 else 0.0
@@ -1216,7 +1248,7 @@ class MainActivity : AppCompatActivity() {
                 vp.attachViews(vlcVideoLayout, null, false, false)
                 applyVlcScaleMode()
             } catch (_: Exception) {
-                stopVlcInternal()
+                stopVlcOnFatalError()
                 val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC SURFACE)")
                 evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                 return
@@ -1256,7 +1288,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     mainHandler.post {
                         if (playSeq == currentPlaySeq && isVlcActive && isPlayingActive) {
-                            stopVlcInternal()
+                            stopVlcOnFatalError()
                             val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
                             evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                         }
@@ -3014,8 +3046,9 @@ class MainActivity : AppCompatActivity() {
                 tsSingleAudioConfirmed = false
                 tsNoPmtCount = 0
                 vlcTriedInSession = true
-                val forceSw = (videoDecoderMode == "sw")
+                val forceSw = (videoDecoderMode != "hw")
                 if (!startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = forceSw)) {
+                    stopVlcOnFatalError()
                     val msg = JSONObject.quote("სტრიმი მიუწვდომელია (VLC INIT)")
                     evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                 }
@@ -3056,7 +3089,7 @@ class MainActivity : AppCompatActivity() {
                 val chKey = channelKeyFromUrl(trimmed)
                 if (videoDecoderMode == "auto" && isVlcKeyActive(chKey)) {
                     vlcTriedInSession = true
-                    if (startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = false)) {
+                    if (startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = true)) {
                         return@runOnUiThread
                     }
                     vlcTriedInSession = false
