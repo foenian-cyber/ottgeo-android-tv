@@ -4,7 +4,7 @@
     android:id="@+id/root_container"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#050912">
+    android:background="#000000">
 
     <androidx.media3.ui.AspectRatioFrameLayout
         android:id="@+id/video_aspect_frame"
@@ -41,7 +41,7 @@
         android:id="@+id/splash_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#050912"
+        android:background="#000000"
         android:gravity="center"
         android:orientation="vertical"
         android:padding="24dp"
@@ -60,7 +60,7 @@
             android:layout_height="36dp"
             android:layout_marginTop="20dp"
             android:indeterminate="true"
-            android:indeterminateTint="#38BDF8" />
+            android:indeterminateTint="#E11D48" />
 
         <TextView
             android:id="@+id/splash_status_text"
@@ -77,7 +77,7 @@
         android:id="@+id/error_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#050912"
+        android:background="#000000"
         android:gravity="center"
         android:orientation="vertical"
         android:padding="32dp"

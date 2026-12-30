@@ -828,8 +828,8 @@ class MainActivity : AppCompatActivity() {
             try { exoPlayer?.clearVideoSurfaceView(exoSurfaceView) } catch (_: Exception) {}
             exoSurfaceView.visibility = View.GONE
             videoAspectFrame.visibility = View.GONE
-            window.setBackgroundDrawable(ColorDrawable(Color.parseColor("#050912")))
-            rootContainer.setBackgroundColor(Color.parseColor("#050912"))
+            window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            rootContainer.setBackgroundColor(Color.BLACK)
             if (webView.layerType != View.LAYER_TYPE_NONE) {
                 webView.setLayerType(View.LAYER_TYPE_NONE, null)
             }
@@ -2176,6 +2176,8 @@ class MainActivity : AppCompatActivity() {
         portalHasError = false
         portalErrorIsTimeout = false
         errorOverlay.visibility = View.GONE
+        splashOverlay.animate().cancel()
+        splashOverlay.alpha = 1f
         splashStatusText.text = "იტვირთება..."
         splashOverlay.visibility = View.VISIBLE
         mainHandler.postDelayed(bootTimeoutRunnable, BOOT_TIMEOUT_MS)
@@ -2196,6 +2198,8 @@ class MainActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(bootTimeoutRunnable)
             portalHasError = true
             portalErrorIsTimeout = isTimeout
+            splashOverlay.animate().cancel()
+            splashOverlay.alpha = 1f
             splashOverlay.visibility = View.GONE
             errorTitleText.text = title
             errorDetailText.text = detail
@@ -2213,7 +2217,19 @@ class MainActivity : AppCompatActivity() {
             portalErrorIsTimeout = false
             portalLoadFinished = true
             errorOverlay.visibility = View.GONE
-            splashOverlay.visibility = View.GONE
+            if (splashOverlay.visibility == View.VISIBLE) {
+                splashOverlay.animate().cancel()
+                splashOverlay.animate()
+                    .alpha(0f)
+                    .setDuration(150L)
+                    .withEndAction {
+                        splashOverlay.visibility = View.GONE
+                        splashOverlay.alpha = 1f
+                    }
+                    .start()
+            } else {
+                splashOverlay.visibility = View.GONE
+            }
             webView.setBackgroundColor(Color.TRANSPARENT)
             webView.requestFocus()
         }
@@ -2521,6 +2537,32 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
+        if (errorOverlay.visibility != View.VISIBLE && splashOverlay.visibility != View.VISIBLE) {
+            val hwAct = when (event.keyCode) {
+                KeyEvent.KEYCODE_CHANNEL_UP -> "ch_up"
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> "ch_down"
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "play_pause"
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "play"
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "pause"
+                KeyEvent.KEYCODE_MEDIA_REWIND -> "rw"
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "ff"
+                KeyEvent.KEYCODE_INFO -> "info"
+                KeyEvent.KEYCODE_GUIDE -> "guide"
+                KeyEvent.KEYCODE_PROG_RED -> "red"
+                KeyEvent.KEYCODE_PROG_GREEN -> "green"
+                KeyEvent.KEYCODE_PROG_YELLOW -> "yellow"
+                KeyEvent.KEYCODE_PROG_BLUE -> "blue"
+                else -> null
+            }
+            if (hwAct != null) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    evalJs("if(window.onAndroidHardwareKey)onAndroidHardwareKey('$hwAct');")
+                }
+                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                    return true
+                }
+            }
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -2773,6 +2815,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getEngineName(): String {
             return "ExoPlayer"
+        }
+
+        @JavascriptInterface
+        fun getActiveNativeEngine(): String {
+            return if (isVlcActive) "VLC" else "Exo"
         }
 
         @JavascriptInterface

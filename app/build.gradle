@@ -33,7 +33,9 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             def isReleaseTask = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
             if (file("ottgeo-release.jks").exists()) {
                 signingConfig signingConfigs.release
