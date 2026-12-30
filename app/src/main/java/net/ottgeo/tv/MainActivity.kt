@@ -211,7 +211,7 @@ class MainActivity : AppCompatActivity() {
     private var currentResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
     @Volatile private var preferredAudioLang: String = "rus"
     @Volatile private var lastAspectRatio: Float = 0f
-    @Volatile private var videoDecoderMode: String = "auto"
+    @Volatile private var videoDecoderMode: String = "sw"
 
     @Volatile private var cachedBufferSec: Double = 0.0
     @Volatile private var cachedPositionSec: Double = 0.0
@@ -475,8 +475,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            val savedMode = prefs.getString(KEY_DEC_MODE, "auto") ?: "auto"
-            videoDecoderMode = if (savedMode == "hw" || savedMode == "sw") savedMode else "auto"
+            val savedMode = prefs.getString(KEY_DEC_MODE, "sw") ?: "sw"
+            videoDecoderMode = if (savedMode == "hw") "hw" else "sw"
         } catch (_: Exception) {}
     }
 
@@ -640,7 +640,6 @@ class MainActivity : AppCompatActivity() {
 
         initMediaSourceFactories()
         loadSwVideoKeys()
-        buildExoPlayer(preferSoftwareVideo = false)
         initWebView()
         submitVlcTask { ensureVlcInitialized() }
 
@@ -3001,12 +3000,16 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getEngineName(): String {
-            return "ExoPlayer"
+            return "LibVLC SW"
         }
 
         @JavascriptInterface
         fun getActiveNativeEngine(): String {
-            return if (isVlcActive) "VLC" else "Exo"
+            return if (isVlcActive) {
+                if (vlcUsedSoftwareDecode) "LibVLC SW" else "LibVLC HW"
+            } else {
+                "Exo"
+            }
         }
 
         @JavascriptInterface
@@ -3018,7 +3021,7 @@ class MainActivity : AppCompatActivity() {
         fun setVideoDecoderMode(mode: String) {
             runOnUiThread {
                 val m = mode.trim().lowercase()
-                videoDecoderMode = if (m == "hw" || m == "sw") m else "auto"
+                videoDecoderMode = if (m == "hw") "hw" else "sw"
                 try {
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                         .edit()
@@ -3034,30 +3037,15 @@ class MainActivity : AppCompatActivity() {
                     tsSegmentInspected = false
                     tsSingleAudioConfirmed = false
                     tsNoPmtCount.set(0)
-                    if (isVlcActive) {
-                        val forceSw = (videoDecoderMode != "hw")
-                        startVlcPlayback(
-                            currentPlayUrl,
-                            currentPlayReferer,
-                            notifyFallback = false,
-                            forceSwVlc = forceSw,
-                            seekToMs = seekMs,
-                            isVodStream = cachedIsVod
-                        )
-                    } else {
-                        val wantSw = when (videoDecoderMode) {
-                            "sw" -> true
-                            "hw" -> false
-                            else -> swVideoChannelKeys.contains(channelKeyFromUrl(currentPlayUrl))
-                        }
-                        hwTriedInSession = !wantSw
-                        swTriedInSession = wantSw
-                        vlcTriedInSession = false
-                        pendingSwVideoKey = null
-                        readyProbeStartPosMs = -1L
-                        readyProbeStartWallMs = 0L
-                        playInternal(currentPlayUrl, preferSoftwareVideo = wantSw, referer = currentPlayReferer, seekToMs = seekMs)
-                    }
+                    val forceSw = (videoDecoderMode != "hw")
+                    startVlcPlayback(
+                        currentPlayUrl,
+                        currentPlayReferer,
+                        notifyFallback = false,
+                        forceSwVlc = forceSw,
+                        seekToMs = seekMs,
+                        isVodStream = cachedIsVod
+                    )
                 }
             }
         }
@@ -3330,11 +3318,16 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun play(url: String) {
-            playWithHeaders(url, "")
+            playVlcInternalBridge(url, "", isVodStream = false)
         }
 
         @JavascriptInterface
         fun playWithHeaders(url: String, referer: String) {
+            playVlcInternalBridge(url, referer, isVodStream = false)
+        }
+
+        @JavascriptInterface
+        fun playExoFallback(url: String, referer: String) {
             val trimmed = url.trim()
             if (!isSafePublicHttpUrl(trimmed)) {
                 runOnUiThread {
@@ -3349,6 +3342,7 @@ class MainActivity : AppCompatActivity() {
                 isPlayingActive = true
                 currentPlayUrl = trimmed
                 currentPlayReferer = cleanRef
+                lastAspectRatio = 0f
                 cachedIsVod = false
                 jsPaused = false
                 needsReprepareOnResume = false
@@ -3360,19 +3354,8 @@ class MainActivity : AppCompatActivity() {
                 tsSingleAudioConfirmed = false
                 tsNoPmtCount.set(0)
                 val chKey = channelKeyFromUrl(trimmed)
-                if (videoDecoderMode == "auto" && isVlcKeyActive(chKey)) {
-                    vlcTriedInSession = true
-                    if (startVlcPlayback(trimmed, cleanRef, notifyFallback = false, forceSwVlc = true)) {
-                        return@runOnUiThread
-                    }
-                    vlcTriedInSession = false
-                }
-                vlcTriedInSession = false
-                val wantSw = when (videoDecoderMode) {
-                    "sw" -> true
-                    "hw" -> false
-                    else -> swVideoChannelKeys.contains(chKey)
-                }
+                vlcTriedInSession = true
+                val wantSw = (videoDecoderMode == "sw") || swVideoChannelKeys.contains(chKey)
                 hwTriedInSession = !wantSw
                 swTriedInSession = wantSw
                 pendingSwVideoKey = null
