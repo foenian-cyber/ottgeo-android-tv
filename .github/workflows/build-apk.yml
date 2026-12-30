@@ -26,10 +26,14 @@ jobs:
       - name: Decode Release Keystore
         env:
           KS_B64: ${{ secrets.OTTGEO_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.OTTGEO_KEYSTORE_PASS }}
         run: |
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | tr -d '\n\r ' | base64 --decode > app/ottgeo-release.jks
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::Missing OTTGEO_KEYSTORE_BASE64 or OTTGEO_KEYSTORE_PASS secret — aborting release build"
+            exit 1
           fi
+          echo "$KS_B64" | tr -d '\n\r ' | base64 --decode > app/ottgeo-release.jks
+          test -s app/ottgeo-release.jks
 
       - name: Build Release APK
         env:

@@ -11,8 +11,8 @@ android {
         applicationId "net.ottgeo.tv"
         minSdk 21
         targetSdk 34
-        versionCode 38
-        versionName "2.6.7"
+        versionCode 39
+        versionName "2.6.8"
 
         ndk {
             abiFilters 'armeabi-v7a', 'arm64-v8a'
@@ -34,7 +34,14 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig file("ottgeo-release.jks").exists() ? signingConfigs.release : signingConfigs.debug
+            def isReleaseTask = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+            if (file("ottgeo-release.jks").exists()) {
+                signingConfig signingConfigs.release
+            } else if (System.getenv("CI") == "true" && isReleaseTask) {
+                throw new GradleException("Missing ottgeo-release.jks in CI release build — refusing debug keystore fallback")
+            } else {
+                signingConfig signingConfigs.debug
+            }
         }
     }
 
