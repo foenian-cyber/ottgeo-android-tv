@@ -66,12 +66,17 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.ChannelMixingAudioProcessor
+import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -1341,6 +1346,51 @@ class MainActivity : AppCompatActivity() {
         return tag == null || tag == currentPlaySeq
     }
 
+    private fun buildStereoDownmixCoeffs(channelCount: Int): FloatArray {
+        val coeffs = when (channelCount) {
+            1 -> floatArrayOf(1.0f, 1.0f)
+            2 -> return floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f)
+            3 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.707f, 0.707f)
+            4 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f)
+            5 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.707f, 0.707f, 0.5f, 0.0f, 0.0f, 0.5f)
+            6 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.707f, 0.707f, 0.2f, 0.2f, 0.5f, 0.0f, 0.0f, 0.5f)
+            7 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.707f, 0.707f, 0.2f, 0.2f, 0.35f, 0.35f, 0.5f, 0.0f, 0.0f, 0.5f)
+            8 -> floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.707f, 0.707f, 0.2f, 0.2f, 0.4f, 0.0f, 0.0f, 0.4f, 0.4f, 0.0f, 0.0f, 0.4f)
+            else -> throw IllegalArgumentException("Expected 1..8 channels")
+        }
+        var sumL = 0.0f
+        var sumR = 0.0f
+        var i = 0
+        while (i < coeffs.size) {
+            sumL += coeffs[i]
+            sumR += coeffs[i + 1]
+            i += 2
+        }
+        val scale = 1.0f / maxOf(1.0f, sumL, sumR)
+        for (idx in coeffs.indices) {
+            coeffs[idx] *= scale
+        }
+        return coeffs
+    }
+
+    private fun buildStereoDownmixProcessor(): ChannelMixingAudioProcessor {
+        return ChannelMixingAudioProcessor().apply {
+            for (ch in 1..8) {
+                putChannelMixingMatrix(ChannelMixingMatrix(ch, 2, buildStereoDownmixCoeffs(ch)))
+            }
+        }
+    }
+
+    private fun computeExoTargetBufferBytes(lowRamTv: Boolean): Int {
+        val memClass = try {
+            (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.memoryClass ?: 256
+        } catch (_: Exception) {
+            256
+        }
+        val budgetMb = (memClass.coerceAtLeast(64) / 4).coerceIn(16, if (lowRamTv) 32 else 80)
+        return budgetMb * 1024 * 1024
+    }
+
     private fun buildExoPlayer(preferSoftwareVideo: Boolean) {
         try {
             exoPlayer?.clearVideoSurfaceView(exoSurfaceView)
@@ -1349,7 +1399,18 @@ class MainActivity : AppCompatActivity() {
         exoPlayer = null
         playerUsesSoftwareVideo = preferSoftwareVideo
 
-        val renderersFactory = DefaultRenderersFactory(this)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setAudioProcessors(arrayOf<AudioProcessor>(buildStereoDownmixProcessor()))
+                    .build()
+            }
+        }
             // Prefer Jellyfin FFmpeg audio decoder (AC-3, E-AC-3, MP2, DTS, AAC) on all Android TV boxes & phones
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
@@ -1388,11 +1449,11 @@ class MainActivity : AppCompatActivity() {
             .setBufferDurationsMs(
                 if (lowRamTv) 10000 else 15000,
                 if (lowRamTv) 25000 else 45000,
-                2000,
+                if (lowRamTv) 1500 else 1000,
                 if (lowRamTv) 4000 else 5000
             )
             .setBackBuffer(if (lowRamTv) 2000 else 6000, true)
-            .setTargetBufferBytes(if (lowRamTv) 24 * 1024 * 1024 else 64 * 1024 * 1024)
+            .setTargetBufferBytes(computeExoTargetBufferBytes(lowRamTv))
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -2165,9 +2226,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.9"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.11"
         } catch (_: Exception) {
-            "2.6.9"
+            "2.6.11"
         }
     }
 
@@ -2747,6 +2808,9 @@ class MainActivity : AppCompatActivity() {
             val installedInfo = packageManager.getPackageInfo(packageName, flags)
             val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return false
             if (archiveInfo.packageName != packageName) return false
+            val installedVer = PackageInfoCompat.getLongVersionCode(installedInfo)
+            val archiveVer = PackageInfoCompat.getLongVersionCode(archiveInfo)
+            if (archiveVer < installedVer) return false
             val installedDigests = extractPackageCertDigests(installedInfo)
             val archiveDigests = extractPackageCertDigests(archiveInfo)
             installedDigests.isNotEmpty() && installedDigests == archiveDigests
