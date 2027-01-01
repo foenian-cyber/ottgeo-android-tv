@@ -61,6 +61,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -87,6 +88,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -303,7 +305,7 @@ class MainActivity : AppCompatActivity() {
                             val posAdvanced = (curPosMs - lastTelemetryPosMs) >= 500L
                             if (posAdvanced && rendered == lastTelemetryRenderedFrames) {
                                 midStreamVideoFrozenTicks++
-                                if (midStreamVideoFrozenTicks >= 6) {
+                                if (midStreamVideoFrozenTicks >= 4) {
                                     midStreamVideoFrozenTicks = 0
                                     handleMidStreamVideoFreeze()
                                     return
@@ -394,15 +396,17 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_UPD_INSTALLED_AT = "apk_upd_installed_at"
         private const val BOOT_TIMEOUT_MS = 15_000L
         private const val STANDBY_RECONNECT_MS = 10_000L
-        private const val VIDEO_HANG_POLL_MS = 500L
-        private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
-        private const val VIDEO_HANG_HW_MAX_MS = 6000L
-        private const val VIDEO_HANG_SW_MAX_MS = 4500L
-        private const val STALL_BUFFER_MAX_TICKS = 25
-        private const val VLC_CACHE_MS = 1800
-        private const val VLC_START_TIMEOUT_MS = 7_500L
+        private const val VIDEO_HANG_POLL_MS = 250L
+        private const val VIDEO_HANG_AUDIO_ADV_MS = 1200L
+        private const val VIDEO_HANG_HW_MAX_MS = 3000L
+        private const val VIDEO_HANG_SW_MAX_MS = 2200L
+        private const val STALL_BUFFER_MAX_TICKS = 15
+        private const val VLC_CACHE_MS = 1200
+        private const val VLC_START_TIMEOUT_MS = 5_500L
+        private const val VLC_NO_VIDEO_MS = 1600L
         private const val VLC_KEY_TTL_MS = 6L * 60L * 60L * 1000L
-        private const val VLC_IDLE_RELEASE_MS = 30_000L
+        private const val VLC_IDLE_RELEASE_LOW_RAM_MS = 30_000L
+        private const val VLC_IDLE_RELEASE_NORMAL_MS = 120_000L
         private const val MAX_APK_BYTES = 150_000_000L
     }
 
@@ -615,8 +619,8 @@ class MainActivity : AppCompatActivity() {
             .connectionPool(sharedPool)
             .dns(safePublicDns)
             .addNetworkInterceptor(createSafeRedirectInterceptor())
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -657,6 +661,26 @@ class MainActivity : AppCompatActivity() {
         finishAffinity()
     }
 
+    private fun createFastLoadErrorPolicy(): LoadErrorHandlingPolicy {
+        return object : DefaultLoadErrorHandlingPolicy(2) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val ex = loadErrorInfo.exception
+                if (ex is ParserException || ex is java.io.FileNotFoundException) {
+                    return C.TIME_UNSET
+                }
+                val httpCode = findHttpResponseCode(ex)
+                if (httpCode != null && (httpCode == 401 || httpCode == 403 || httpCode == 404 || httpCode == 410 || httpCode == 451)) {
+                    return C.TIME_UNSET
+                }
+                return when (loadErrorInfo.errorCount) {
+                    1 -> 400L
+                    2 -> 900L
+                    else -> C.TIME_UNSET
+                }
+            }
+        }
+    }
+
     private fun initMediaSourceFactories() {
         val rawHttpFactory = OkHttpDataSource.Factory(okHttpClient!!)
             .setUserAgent(USER_AGENT)
@@ -668,7 +692,7 @@ class MainActivity : AppCompatActivity() {
 
         val hlsExtractorFactory = DefaultHlsExtractorFactory(tsFlags, false)
         val tsExtractorsFactory = DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
-        val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
+        val errorPolicy = createFastLoadErrorPolicy()
 
         hlsMediaSourceFactory = HlsMediaSource.Factory(hlsHttpFactory)
             .setExtractorFactory(hlsExtractorFactory)
@@ -1033,7 +1057,7 @@ class MainActivity : AppCompatActivity() {
                                         commitVlcVideoReady(evSeq, vt2?.width ?: 0, vt2?.height ?: 0)
                                     }
                                     pendingVlcVoutReadyRunnable = r
-                                    mainHandler.postDelayed(r, 250L)
+                                    mainHandler.postDelayed(r, 120L)
                                 }
                             }
                         }
@@ -1062,7 +1086,7 @@ class MainActivity : AppCompatActivity() {
                             } else if (!vlcSawVout && tMs >= 0L) {
                                 if (vlcPlayStartTimeMs < 0L) {
                                     vlcPlayStartTimeMs = tMs
-                                } else if (tMs - vlcPlayStartTimeMs >= 2500L) {
+                                } else if (tMs - vlcPlayStartTimeMs >= VLC_NO_VIDEO_MS) {
                                     mainHandler.post {
                                         if (evSeq != vlcPlayingSeq || evSeq != currentPlaySeq || !isVlcActive || !isPlayingActive || vlcFirstFrameRendered || vlcSawVout) return@post
                                         mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
@@ -1193,7 +1217,7 @@ class MainActivity : AppCompatActivity() {
             submitVlcTask {
                 try { vp.stop() } catch (_: Exception) {}
             }
-            mainHandler.postDelayed(vlcIdleReleaseRunnable, VLC_IDLE_RELEASE_MS)
+            mainHandler.postDelayed(vlcIdleReleaseRunnable, if (isLowRamAndroidDevice()) VLC_IDLE_RELEASE_LOW_RAM_MS else VLC_IDLE_RELEASE_NORMAL_MS)
         }
     }
 
@@ -1334,7 +1358,7 @@ class MainActivity : AppCompatActivity() {
             vlcVideoLayout.addOnLayoutChangeListener(layoutListener)
             val fallback = Runnable { attachAndLaunchVlc() }
             pendingVlcAttachFallback = fallback
-            mainHandler.postDelayed(fallback, 350L)
+            mainHandler.postDelayed(fallback, 150L)
         }
 
         if (notifyFallback) {
@@ -1643,6 +1667,19 @@ class MainActivity : AppCompatActivity() {
                         }
                         return
                     }
+                }
+                if (isDirectVlcFallbackError(error) && videoDecoderMode == "auto" && !vlcTriedInSession && currentPlayUrl.isNotEmpty() && isPlayingActive) {
+                    val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
+                    vlcTriedInSession = true
+                    mainHandler.post {
+                        if (errSeq == currentPlaySeq && isPlayingActive) {
+                            if (!startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true, seekToMs = seekMs)) {
+                                val msg = JSONObject.quote("სტრიმი მიუწვდომელია (Exo ${error.errorCodeName})")
+                                evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                            }
+                        }
+                    }
+                    return
                 }
                 val httpCode = findHttpResponseCode(error)
                 val label = if (httpCode != null) {
@@ -2100,6 +2137,18 @@ class MainActivity : AppCompatActivity() {
         evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
     }
 
+    private fun isDirectVlcFallbackError(error: PlaybackException): Boolean {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED -> true
+            else -> false
+        }
+    }
+
     private fun isVideoDecoderError(error: PlaybackException): Boolean {
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
@@ -2227,7 +2276,7 @@ class MainActivity : AppCompatActivity() {
             val refOrigin = "${refUri.scheme}://${refUri.authority}"
             val reqProps = mapOf("Referer" to cleanRef, "Origin" to refOrigin)
             val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
-            val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
+            val errorPolicy = createFastLoadErrorPolicy()
             if (isHls) {
                 val hlsHttp = OkHttpDataSource.Factory(hlsOkHttpClient!!)
                     .setUserAgent(USER_AGENT)
@@ -2307,15 +2356,15 @@ class MainActivity : AppCompatActivity() {
             holder.addCallback(cb)
             val fallback = Runnable { bindSurfaceAndPrepare() }
             pendingExoSurfaceTimeout = fallback
-            mainHandler.postDelayed(fallback, 400L)
+            mainHandler.postDelayed(fallback, 180L)
         }
     }
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.13"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.14"
         } catch (_: Exception) {
-            "2.6.13"
+            "2.6.14"
         }
     }
 
