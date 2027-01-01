@@ -2,7 +2,6 @@ package net.ottgeo.tv
 
 import android.annotation.SuppressLint
 import android.app.ActivityManager
-import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -26,7 +25,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.SurfaceHolder
@@ -206,7 +204,6 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var playerUsesSoftwareVideo = false
 
     @Volatile private var isPipMode = false
-    private var pipModeBeforeSystemPip = false
     private var lastPipRect: FloatArray? = null
     @Volatile private var isPlayingActive = false
     @Volatile private var firstFrameRendered = false
@@ -696,7 +693,7 @@ class MainActivity : AppCompatActivity() {
 
         hlsMediaSourceFactory = HlsMediaSource.Factory(hlsHttpFactory)
             .setExtractorFactory(hlsExtractorFactory)
-            .setAllowChunklessPreparation(false)
+            .setAllowChunklessPreparation(true)
             .setLoadErrorHandlingPolicy(errorPolicy)
 
         defaultMediaSourceFactory = DefaultMediaSourceFactory(rawHttpFactory, tsExtractorsFactory)
@@ -730,54 +727,6 @@ class MainActivity : AppCompatActivity() {
                     applyPipBounds(true)
                 }
             }, 120L)
-        }
-    }
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isPlayingActive && !isTelevisionDevice() && !isFinishing && !isDestroyed) {
-            if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-                try {
-                    val params = PictureInPictureParams.Builder()
-                        .setAspectRatio(Rational(16, 9))
-                        .build()
-                    enterPictureInPictureMode(params)
-                } catch (_: Exception) {}
-            }
-        }
-    }
-
-    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (isInPictureInPictureMode && isPlayingActive) {
-            pipModeBeforeSystemPip = isPipMode
-            webView.visibility = View.GONE
-            applySystemPipFullscreenBounds()
-        } else {
-            webView.visibility = View.VISIBLE
-            setNativeVideoLayerActive(isPlayingActive)
-            isPipMode = pipModeBeforeSystemPip
-            val rect = lastPipRect
-            if (isPipMode && rect != null && rect.size == 4) {
-                applyPipRect(rect[0], rect[1], rect[2], rect[3])
-            } else {
-                applyPipBounds(isPipMode)
-            }
-        }
-    }
-
-    private fun applySystemPipFullscreenBounds() {
-        rootContainer.post {
-            val lp = videoAspectFrame.layoutParams as FrameLayout.LayoutParams
-            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-            lp.leftMargin = 0
-            lp.topMargin = 0
-            lp.gravity = Gravity.CENTER
-            videoAspectFrame.layoutParams = lp
-            videoAspectFrame.requestLayout()
-            vlcVideoLayout.layoutParams = FrameLayout.LayoutParams(lp)
-            vlcVideoLayout.requestLayout()
         }
     }
 
@@ -1493,7 +1442,7 @@ class MainActivity : AppCompatActivity() {
             DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
             if (lowRamTv) 10000 else 15000,
             if (lowRamTv) 25000 else 45000,
-            if (lowRamTv) 1500 else 1000,
+            if (lowRamTv) 750 else 500,
             if (lowRamTv) 4000 else 5000,
             computeExoTargetBufferBytes(lowRamTv),
             false,
@@ -1929,14 +1878,47 @@ class MainActivity : AppCompatActivity() {
 
             if (reqSeq != currentPlaySeq) return@Interceptor resp
 
-            if (!tsSegmentInspected && peekTracks.size == 1) {
-                tsSegmentInspected = true
-                tsNoPmtCount = 0
-                tsSingleAudioConfirmed = true
-                if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
-                    applyPreferredAudioForSingleTs(reqSeq, preferredAudioLang)
+            if (!tsSegmentInspected) {
+                if (peekTracks.size == 1) {
+                    tsSegmentInspected = true
+                    tsNoPmtCount = 0
+                    tsSingleAudioConfirmed = true
+                    if (!tsManualAudioSelected && preferredAudioLang.isNotEmpty()) {
+                        applyPreferredAudioForSingleTs(reqSeq, preferredAudioLang)
+                    }
+                    return@Interceptor resp
                 }
-                return@Interceptor resp
+                if (peekTracks.size > 1 && !tsManualAudioSelected) {
+                    tsSegmentInspected = true
+                    tsNoPmtCount = 0
+                    var prefIdx = 0
+                    if (preferredAudioLang.isNotEmpty()) {
+                        for (k in peekTracks.indices) {
+                            if (matchLangPref(peekTracks[k].lang, preferredAudioLang)) {
+                                prefIdx = k
+                                break
+                            }
+                        }
+                    }
+                    tsActiveAudioIdx = prefIdx
+                    tsMuxedTracks = peekTracks
+                    mainHandler.post {
+                        if (reqSeq != currentPlaySeq || isVlcActive) return@post
+                        exoPlayer?.let { refreshCachedAudioTracks(it) }
+                        evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
+                    }
+                    // Zero-copy first segment so ExoPlayer renders frame 1 on first ~300 KB instead of blocking on full 3-5 MB body.bytes()
+                    return@Interceptor resp
+                }
+                if (peekTracks.isEmpty()) {
+                    val miss = tsNoPmtCount + 1
+                    tsNoPmtCount = miss
+                    if (miss >= 3) {
+                        tsSingleAudioConfirmed = true
+                    }
+                    // Avoid buffering full 5 MB startup segment when PMT wasn't inside first 64 KB
+                    return@Interceptor resp
+                }
             }
 
             // For chunked responses (contentLen < 0L): never blindly buffer unbounded streams into heap
@@ -2283,7 +2265,7 @@ class MainActivity : AppCompatActivity() {
                     .setDefaultRequestProperties(reqProps)
                 HlsMediaSource.Factory(hlsHttp)
                     .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, false))
-                    .setAllowChunklessPreparation(false)
+                    .setAllowChunklessPreparation(true)
                     .setLoadErrorHandlingPolicy(errorPolicy)
                     .createMediaSource(mediaItem)
             } else {
@@ -2362,9 +2344,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.14"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.15"
         } catch (_: Exception) {
-            "2.6.14"
+            "2.6.15"
         }
     }
 
@@ -2767,60 +2749,54 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         pausedAtMs = System.currentTimeMillis()
-        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-        if (!inPip) {
-            try {
-                if (isVlcActive) {
-                    val vp = vlcPlayer
-                    val seq = vlcPlayingSeq
-                    if (vp != null) {
-                        submitVlcTask {
-                            if (seq == vlcPlayingSeq && isVlcActive) {
-                                try { vp.pause() } catch (_: Exception) {}
-                            }
+        try {
+            if (isVlcActive) {
+                val vp = vlcPlayer
+                val seq = vlcPlayingSeq
+                if (vp != null) {
+                    submitVlcTask {
+                        if (seq == vlcPlayingSeq && isVlcActive) {
+                            try { vp.pause() } catch (_: Exception) {}
                         }
                     }
-                } else {
-                    exoPlayer?.playWhenReady = false
-                    exoPlayer?.pause()
                 }
-            } catch (_: Exception) {}
-            try { webView.onPause() } catch (_: Exception) {}
-        }
+            } else {
+                exoPlayer?.playWhenReady = false
+                exoPlayer?.pause()
+            }
+        } catch (_: Exception) {}
+        try { webView.onPause() } catch (_: Exception) {}
     }
 
     override fun onStop() {
         super.onStop()
-        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-        if (!inPip) {
-            cancelPendingSurfaceCallbacks()
-            cancelPendingVlcLayoutWait()
-            mainHandler.removeCallbacks(hwFreezeCheckRunnable)
-            mainHandler.removeCallbacks(telemetryTicker)
-            mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
-            try {
-                if (isPlayingActive) {
-                    stoppedByLifecycle = true
-                    if (cachedIsVod && cachedPositionSec > 1.0) {
-                        resumePositionMs = (cachedPositionSec * 1000.0).toLong()
+        cancelPendingSurfaceCallbacks()
+        cancelPendingVlcLayoutWait()
+        mainHandler.removeCallbacks(hwFreezeCheckRunnable)
+        mainHandler.removeCallbacks(telemetryTicker)
+        mainHandler.removeCallbacks(vlcStartWatchdogRunnable)
+        try {
+            if (isPlayingActive) {
+                stoppedByLifecycle = true
+                if (cachedIsVod && cachedPositionSec > 1.0) {
+                    resumePositionMs = (cachedPositionSec * 1000.0).toLong()
+                }
+            }
+            if (isVlcActive) {
+                vlcPlayingSeq = -1
+                abandonVlcAudioFocus()
+                val vp = vlcPlayer
+                if (vp != null) {
+                    try { vp.detachViews() } catch (_: Exception) {}
+                    submitVlcTask {
+                        try { vp.stop() } catch (_: Exception) {}
                     }
                 }
-                if (isVlcActive) {
-                    vlcPlayingSeq = -1
-                    abandonVlcAudioFocus()
-                    val vp = vlcPlayer
-                    if (vp != null) {
-                        try { vp.detachViews() } catch (_: Exception) {}
-                        submitVlcTask {
-                            try { vp.stop() } catch (_: Exception) {}
-                        }
-                    }
-                } else {
-                    exoPlayer?.playWhenReady = false
-                    exoPlayer?.stop()
-                }
-            } catch (_: Exception) {}
-        }
+            } else {
+                exoPlayer?.playWhenReady = false
+                exoPlayer?.stop()
+            }
+        } catch (_: Exception) {}
     }
 
     override fun onResume() {
@@ -3676,24 +3652,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        }
-
-        @JavascriptInterface
-        fun enterPip(): Boolean {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevisionDevice() && !isFinishing && !isDestroyed &&
-                packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-            ) {
-                runOnUiThread {
-                    try {
-                        val params = PictureInPictureParams.Builder()
-                            .setAspectRatio(Rational(16, 9))
-                            .build()
-                        enterPictureInPictureMode(params)
-                    } catch (_: Exception) {}
-                }
-                return true
-            }
-            return false
         }
     }
 }
