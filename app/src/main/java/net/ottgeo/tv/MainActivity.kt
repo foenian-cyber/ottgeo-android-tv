@@ -85,6 +85,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -1424,6 +1425,7 @@ class MainActivity : AppCompatActivity() {
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf<AudioProcessor>(buildStereoDownmixProcessor()))
                     .build()
             }
@@ -1461,20 +1463,19 @@ class MainActivity : AppCompatActivity() {
         trackSelector.setParameters(tsParams)
 
         // Enforce strict targetBufferBytes ceiling (prioritizeTimeOverSizeThresholds=false) to prevent LMK OOM kills on 1-2 GB TV boxes
+        // Subclass DefaultLoadControl directly (never Kotlin `LoadControl by`) so Java default interface methods like onTracksSelected() are inherited cleanly (KT-18324)
         val lowRamTv = isLowRamAndroidDevice()
-        val baseLoadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                if (lowRamTv) 10000 else 15000,
-                if (lowRamTv) 25000 else 45000,
-                if (lowRamTv) 1500 else 1000,
-                if (lowRamTv) 4000 else 5000
-            )
-            .setBackBuffer(if (lowRamTv) 2000 else 6000, true)
-            .setTargetBufferBytes(computeExoTargetBufferBytes(lowRamTv))
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .build()
-
-        val loadControl: LoadControl = object : LoadControl by baseLoadControl {
+        val loadControl: LoadControl = object : DefaultLoadControl(
+            DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+            if (lowRamTv) 10000 else 15000,
+            if (lowRamTv) 25000 else 45000,
+            if (lowRamTv) 1500 else 1000,
+            if (lowRamTv) 4000 else 5000,
+            computeExoTargetBufferBytes(lowRamTv),
+            false,
+            if (lowRamTv) 2000 else 6000,
+            true
+        ) {
             override fun shouldStartPlayback(
                 timeline: Timeline,
                 mediaPeriodId: MediaSource.MediaPeriodId,
@@ -1483,7 +1484,7 @@ class MainActivity : AppCompatActivity() {
                 rebuffering: Boolean,
                 targetLiveOffsetUs: Long
             ): Boolean {
-                return baseLoadControl.shouldStartPlayback(
+                return super.shouldStartPlayback(
                     timeline,
                     mediaPeriodId,
                     bufferedDurationUs,
@@ -2312,9 +2313,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.12"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.13"
         } catch (_: Exception) {
-            "2.6.12"
+            "2.6.13"
         }
     }
 
