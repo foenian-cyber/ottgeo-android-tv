@@ -63,6 +63,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -75,12 +76,14 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -220,6 +223,7 @@ class MainActivity : AppCompatActivity() {
     private var lastTelemetryRenderedFrames: Int = -1
     private var lastTelemetryPosMs: Long = -1L
     private var midStreamVideoFrozenTicks: Int = 0
+    private var continuousBufferingTicks: Int = 0
 
     private var pendingExoSurfaceCallback: SurfaceHolder.Callback? = null
     private var pendingExoSurfaceTimeout: Runnable? = null
@@ -314,6 +318,18 @@ class MainActivity : AppCompatActivity() {
                         lastTelemetryRenderedFrames = -1
                         lastTelemetryPosMs = -1L
                     }
+                    if (firstFrameRendered && !jsPaused && p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
+                        continuousBufferingTicks++
+                        if (continuousBufferingTicks >= STALL_BUFFER_MAX_TICKS) {
+                            continuousBufferingTicks = 0
+                            stopExoOnFatalError()
+                            val msg = JSONObject.quote("სტრიმი შეჩერდა (Exo STALL_TIMEOUT)")
+                            evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
+                            return
+                        }
+                    } else {
+                        continuousBufferingTicks = 0
+                    }
                 } catch (_: Exception) {}
                 mainHandler.postDelayed(this, 1000L)
             }
@@ -381,6 +397,7 @@ class MainActivity : AppCompatActivity() {
         private const val VIDEO_HANG_AUDIO_ADV_MS = 2000L
         private const val VIDEO_HANG_HW_MAX_MS = 6000L
         private const val VIDEO_HANG_SW_MAX_MS = 4500L
+        private const val STALL_BUFFER_MAX_TICKS = 25
         private const val VLC_CACHE_MS = 1800
         private const val VLC_START_TIMEOUT_MS = 7_500L
         private const val VLC_KEY_TTL_MS = 6L * 60L * 60L * 1000L
@@ -783,7 +800,7 @@ class MainActivity : AppCompatActivity() {
         val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
         if (videoDecoderMode == "auto") {
             if (!playerUsesSoftwareVideo && !swTriedInSession && !isLowRamAndroidDevice()) {
-                switchToSoftwareAndReplay()
+                switchToSoftwareAndReplay(seekMs)
                 return
             }
             if (!vlcTriedInSession) {
@@ -1445,7 +1462,7 @@ class MainActivity : AppCompatActivity() {
 
         // Enforce strict targetBufferBytes ceiling (prioritizeTimeOverSizeThresholds=false) to prevent LMK OOM kills on 1-2 GB TV boxes
         val lowRamTv = isLowRamAndroidDevice()
-        val loadControl = DefaultLoadControl.Builder()
+        val baseLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 if (lowRamTv) 10000 else 15000,
                 if (lowRamTv) 25000 else 45000,
@@ -1456,6 +1473,26 @@ class MainActivity : AppCompatActivity() {
             .setTargetBufferBytes(computeExoTargetBufferBytes(lowRamTv))
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
+
+        val loadControl: LoadControl = object : LoadControl by baseLoadControl {
+            override fun shouldStartPlayback(
+                timeline: Timeline,
+                mediaPeriodId: MediaSource.MediaPeriodId,
+                bufferedDurationUs: Long,
+                playbackSpeed: Float,
+                rebuffering: Boolean,
+                targetLiveOffsetUs: Long
+            ): Boolean {
+                return baseLoadControl.shouldStartPlayback(
+                    timeline,
+                    mediaPeriodId,
+                    bufferedDurationUs,
+                    playbackSpeed,
+                    rebuffering,
+                    C.TIME_UNSET
+                )
+            }
+        }
 
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -1476,6 +1513,7 @@ class MainActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (!isCurrentMediaCallbackValid(player)) return
                 firstFrameRendered = true
+                continuousBufferingTicks = 0
                 readyProbeStartPosMs = -1L
                 readyProbeStartWallMs = 0L
                 val commitSwKey = pendingSwVideoKey
@@ -1489,6 +1527,9 @@ class MainActivity : AppCompatActivity() {
                 cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
                 mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                 refreshCachedAudioTracks(player)
+                if (player.playbackState == Player.STATE_READY && checkUnsupportedAudioFallback(player)) {
+                    return
+                }
                 val vs = player.videoSize
                 val w = if (vs.width > 0) vs.width else 0
                 val h = if (vs.height > 0) vs.height else 0
@@ -1518,6 +1559,7 @@ class MainActivity : AppCompatActivity() {
             override fun onTracksChanged(tracks: Tracks) {
                 if (isCurrentMediaCallbackValid(player)) {
                     refreshCachedAudioTracks(player)
+                    if (checkUnsupportedAudioFallback(player)) return
                     evalJs("if(window.onAndroidAudioTracksChanged)onAndroidAudioTracksChanged();")
                 }
             }
@@ -1529,6 +1571,7 @@ class MainActivity : AppCompatActivity() {
                         evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(true);")
                     }
                     Player.STATE_READY -> {
+                        continuousBufferingTicks = 0
                         val durMs = player.duration
                         cachedIsVod = (durMs > 0L && durMs != C.TIME_UNSET && !player.isCurrentMediaItemLive)
                         refreshCachedAudioTracks(player)
@@ -1536,6 +1579,7 @@ class MainActivity : AppCompatActivity() {
                             mainHandler.removeCallbacks(hwFreezeCheckRunnable)
                             readyProbeStartPosMs = -1L
                             readyProbeStartWallMs = 0L
+                            if (checkUnsupportedAudioFallback(player)) return
                             evalJs("if(window.onAndroidPlayerBuffering)onAndroidPlayerBuffering(false);")
                         } else if (videoDecoderMode == "auto" && player.playWhenReady) {
                             // Keep monotonic wall start across brief BUFFERING<->READY flickers so hang detection cannot stall forever
@@ -1564,9 +1608,10 @@ class MainActivity : AppCompatActivity() {
                 readyProbeStartWallMs = 0L
                 val errSeq = currentPlaySeq
                 if (isVideoDecoderError(error) && videoDecoderMode == "auto" && currentPlayUrl.isNotEmpty() && isPlayingActive) {
+                    val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
                     if (!playerUsesSoftwareVideo && !swTriedInSession) {
                         mainHandler.post {
-                            if (errSeq == currentPlaySeq && isPlayingActive) switchToSoftwareAndReplay()
+                            if (errSeq == currentPlaySeq && isPlayingActive) switchToSoftwareAndReplay(seekMs)
                         }
                         return
                     }
@@ -1579,7 +1624,7 @@ class MainActivity : AppCompatActivity() {
                             hwTriedInSession = true
                             mainHandler.post {
                                 if (errSeq == currentPlaySeq && isPlayingActive) {
-                                    playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer)
+                                    playInternal(currentPlayUrl, preferSoftwareVideo = false, referer = currentPlayReferer, seekToMs = seekMs)
                                 }
                             }
                             return
@@ -1589,7 +1634,7 @@ class MainActivity : AppCompatActivity() {
                         vlcTriedInSession = true
                         mainHandler.post {
                             if (errSeq == currentPlaySeq && isPlayingActive) {
-                                if (!startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true)) {
+                                if (!startVlcPlayback(currentPlayUrl, currentPlayReferer, notifyFallback = true, forceSwVlc = true, seekToMs = seekMs)) {
                                     val msg = JSONObject.quote("სტრიმი მიუწვდომელია (Exo ${error.errorCodeName})")
                                     evalJs("if(window.onAndroidPlayerError)onAndroidPlayerError($msg);")
                                 }
@@ -1952,6 +1997,46 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
+    private fun checkUnsupportedAudioFallback(player: ExoPlayer): Boolean {
+        if (!isPlayingActive || isVlcActive || !firstFrameRendered || jsPaused) return false
+        if (videoDecoderMode != "auto" || vlcTriedInSession || currentPlayUrl.isEmpty()) return false
+        if (player.playbackState != Player.STATE_READY || !player.playWhenReady) return false
+        var hasVideo = false
+        var hasAudioGroup = false
+        var hasSelectedAudio = false
+        var supportedAudioTracks = 0
+        for (group in player.currentTracks.groups) {
+            if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
+                hasVideo = true
+            } else if (group.type == C.TRACK_TYPE_AUDIO && group.length > 0) {
+                hasAudioGroup = true
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) hasSelectedAudio = true
+                    if (group.isTrackSupported(i)) supportedAudioTracks++
+                }
+            }
+        }
+        if (hasVideo && hasAudioGroup && !hasSelectedAudio && supportedAudioTracks == 0) {
+            val seekMs = if (cachedIsVod && cachedPositionSec > 1.0) (cachedPositionSec * 1000.0).toLong() else C.TIME_UNSET
+            val seq = currentPlaySeq
+            vlcTriedInSession = true
+            mainHandler.post {
+                if (seq == currentPlaySeq && isPlayingActive && !isVlcActive) {
+                    evalJs("if(window.showToast)showToast('🔊 თავსებადი ხმის ბილიკი ჩაირთო (VLC)');")
+                    startVlcPlayback(
+                        currentPlayUrl,
+                        currentPlayReferer,
+                        notifyFallback = true,
+                        forceSwVlc = true,
+                        seekToMs = seekMs
+                    )
+                }
+            }
+            return true
+        }
+        return false
+    }
+
     private fun checkHardwareDecoderHang() {
         if (!isPlayingActive || isVlcActive || hwFreezeCheckSeq != currentPlaySeq || activePreparedSeq != currentPlaySeq || firstFrameRendered || jsPaused || videoDecoderMode != "auto" || currentPlayUrl.isEmpty()) return
         val p = exoPlayer ?: return
@@ -2040,14 +2125,14 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun switchToSoftwareAndReplay() {
+    private fun switchToSoftwareAndReplay(seekToMs: Long = C.TIME_UNSET) {
         val url = currentPlayUrl
         if (url.isEmpty() || !isPlayingActive) return
         hwTriedInSession = true
         swTriedInSession = true
         pendingSwVideoKey = channelKeyFromUrl(url)
         evalJs("if(window.onAndroidPlayerSwFallback){onAndroidPlayerSwFallback();}else if(window.showToast){showToast('⚡ SW ვიდეო დეკოდერი ჩაირთო');}")
-        playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer)
+        playInternal(url, preferSoftwareVideo = true, referer = currentPlayReferer, seekToMs = seekToMs)
     }
 
     private fun sanitizeHttpHeaderValue(raw: String?): String? {
@@ -2123,6 +2208,7 @@ class MainActivity : AppCompatActivity() {
         lastTelemetryRenderedFrames = -1
         lastTelemetryPosMs = -1L
         midStreamVideoFrozenTicks = 0
+        continuousBufferingTicks = 0
         cachedAudioTracksJson = "[]"
 
         val uri = Uri.parse(url)
@@ -2226,9 +2312,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.11"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.6.12"
         } catch (_: Exception) {
-            "2.6.11"
+            "2.6.12"
         }
     }
 
